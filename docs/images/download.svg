@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="276" height="52" viewBox="0 0 276 52">
+  <title>Download Orbit.exe for Windows x64</title>
+  <defs>
+    <linearGradient id="blue">
+      <stop stop-color="#0754c7"/>
+      <stop offset="1" stop-color="#5639c7"/>
+    </linearGradient>
+  </defs>
+  <rect width="276" height="52" rx="14" fill="url(#blue)"/>
+  <path d="M27 15v14m-6-6 6 6 6-6M17 30v5h20v-5" fill="none" stroke="white" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <g font-family="Arial, sans-serif" font-weight="bold" fill="white">
+    <text x="49" y="32" font-size="16">Download Orbit.exe</text>
+    <rect x="210" y="12" width="52" height="28" rx="8" fill-opacity=".17"/>
+    <text x="236" y="31" font-size="14" text-anchor="middle">x64</text>
+  </g>
+</svg>

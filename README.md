@@ -1,38 +1,83 @@
-# Orbit 0.6.0
+<div align="center">
+  <img src="mark.png" width="96" height="96" alt="Orbit Switch logo">
+  <h1>Orbit Switch</h1>
+  <p>Switch accounts, check quotas, and route API requests across six AI coding tools on Windows.</p>
+  <p><a href="https://github.com/duythiet02/Orbit/releases/download/v0.6.0/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
+  <p><a href="https://github.com/duythiet02/Orbit/releases/tag/v0.6.0">v0.6.0 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
+</div>
 
-Orbit quản lý tài khoản và kết nối cho các ứng dụng lập trình trên Windows 10/11 x64. Giao diện hỗ trợ tiếng Việt và tiếng Anh. Để chạy bản phát hành, mở `Orbit.exe` trên máy có Microsoft Edge WebView2 Runtime.
+![Orbit Switch showing the active Antigravity account, remaining quota, and connection options](docs/images/accounts.png)
 
-## Kết nối
+*Captured in Orbit Switch v0.6.0 using an isolated test profile. The account and usage figures are sample data.*
 
-- **Direct Switch** ghi cấu hình vào ứng dụng được chọn. Có thể đóng Orbit sau khi áp dụng.
-- **Local Router** nhận yêu cầu qua `127.0.0.1:15721`, chuyển đổi giao thức và chọn kết nối dự phòng. Giữ Orbit chạy khi dùng chế độ này.
-- **MCP & Skills** quản lý máy chủ MCP, kỹ năng và chỉ dẫn theo ứng dụng.
-- **Token & chi phí** tổng hợp số liệu cục bộ và lượt gọi qua bộ định tuyến. Giá hiển thị là ước tính.
+## Get started
 
-## Tài khoản
+1. [Download Orbit.exe](https://github.com/duythiet02/Orbit/releases/download/v0.6.0/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
+2. Select an app in the sidebar. Use **Accounts** to manage sign-ins or **Add API** to configure a provider.
+3. Choose a compatible connection and select **Apply**. For automatic failover, start **Local Router** and add a fallback step.
 
-| Ứng dụng | Cách quản lý |
+<details>
+<summary>Verify the unsigned Windows executable</summary>
+
+Run this command in PowerShell from the download folder and compare the result with the SHA-256 digest below.
+
+```powershell
+(Get-FileHash .\Orbit.exe -Algorithm SHA256).Hash
+```
+
+`4074D25AA16248102A1ADDEA50E15FC2F300620D241B5CAD0D4E8A7ECB18437A`
+
+</details>
+
+## Choose how to connect
+
+| | Direct Switch | Local Router |
+| --- | --- | --- |
+| How it works | Writes the selected connection to the app’s configuration. | Routes requests through `127.0.0.1:15721` by default. |
+| When to use it | You want to use one connection and close Orbit. | You want protocol conversion, retries, or fallback providers. |
+| Keep Orbit running? | No | Yes |
+
+<table>
+  <tr>
+    <td width="50%"><a href="docs/images/providers.png"><img src="docs/images/providers.png" alt="API provider search and filters in dark mode"></a></td>
+    <td width="50%"><a href="docs/images/router.png"><img src="docs/images/router.png" alt="Local Router endpoints, fallback chains, and retry settings"></a></td>
+  </tr>
+  <tr>
+    <td><strong>API providers</strong><br>Search by name or filter for local, official, or custom connections.</td>
+    <td><strong>Local Router</strong><br>Set fallback order, timeouts, and retries. Check provider health in one place.</td>
+  </tr>
+</table>
+
+## Supported apps
+
+| App | Account management |
 | --- | --- |
-| Antigravity | Dùng CLI `agy` để kiểm tra đăng nhập và hạn mức. Liên kết hồ sơ Chrome cho lần đăng nhập đầu tiên. |
-| Codex | Quản lý phiên trong `~/.codex/auth.json`. |
-| Claude Code | Lưu tệp thông tin đăng nhập và trường `oauthAccount` trong `~/.claude.json`. |
-| Gemini CLI | Lưu phiên và danh sách tài khoản Google của CLI. |
-| OpenCode | Quản lý phiên từ `~/.local/share/opencode/auth.json`. |
-| Claude Desktop | Mở trang đăng nhập qua hồ sơ Chrome đã chọn. Ứng dụng tự quản lý phiên. |
+| Antigravity | Link a Chrome profile for initial sign-in. Orbit uses the `agy` CLI to check sign-in status and remaining quota. |
+| Codex | Manage sessions stored in `~/.codex/auth.json`. |
+| Claude Code | Save credentials and the `oauthAccount` entry in `~/.claude.json`. |
+| Gemini CLI | Manage CLI sessions and the list of Google accounts. |
+| OpenCode | Manage sessions from `~/.local/share/opencode/auth.json`. |
+| Claude Desktop | Open the sign-in page in the linked Chrome profile. Claude Desktop manages its own session. |
 
-Khi đăng nhập hoặc chuyển tài khoản Antigravity, Orbit đối chiếu email và lưu `plan_tier` nếu CLI cung cấp. Khi thiếu thông tin này, Orbit có thể ước lượng gói từ hạn mức và số token. Nhãn **Pro / Ultra** cho biết chưa đủ dữ liệu để phân biệt hai gói. Bấm vào nhãn để chọn thủ công hoặc quay lại chế độ tự động.
+**Antigravity plan labels.** Orbit matches the account email to the CLI’s `plan_tier` at sign-in or when switching accounts. If the CLI omits the tier, Orbit may estimate it from quota and token usage. **Pro / Ultra** means the available data cannot distinguish the two plans. Select the label to choose manually or return to automatic detection.
 
-## Dữ liệu cục bộ
+## Workspace and usage
 
-Orbit lưu cấu hình và phiên trong `%LOCALAPPDATA%\OrbitDirect`. Windows DPAPI bảo vệ dữ liệu theo người dùng Windows. Bản xuất JSON không kèm phiên đăng nhập và mặc định loại bỏ khóa API.
+- **MCP & Skills** lets you manage MCP servers, skills, and system prompts for each app.
+- **Tokens & costs** combines local usage counters with requests sent through the router. Costs are estimates.
 
-Nếu gặp lỗi đọc kho phiên, giữ nguyên các tệp `.dat` và kiểm tra quyền truy cập của tài khoản Windows trước khi khôi phục bản sao lưu.
+## Local data and backups
 
-## Đóng gói và kiểm thử
+Orbit stores configuration and sessions in `%LOCALAPPDATA%\OrbitDirect`. Windows DPAPI protects saved session data under your Windows account. JSON exports exclude sessions and omit API keys by default.
 
-Trên Windows, `npx tauri build --no-bundle` tự thay đường dẫn máy build bằng `/build` khi biên dịch Rust. Lệnh `cargo build` trực tiếp bỏ qua cấu hình Tauri. Script `package.ps1` kiểm tra đường dẫn trước khi thay thế `Orbit.exe`.
+If Orbit cannot read the session store, keep the original `.dat` files and check Windows file permissions before restoring a backup.
 
-Cần Rust MSVC, Visual Studio C++ Build Tools, WebView2, Node.js 22 và npm. Chạy các lệnh sau từ thư mục dự án trong PowerShell. Lệnh đóng gói thay thế `Orbit.exe` ở thư mục gốc.
+## Build and test
+
+<details>
+<summary>Windows prerequisites, build commands, and checks</summary>
+
+Install Rust with the MSVC toolchain, Visual Studio C++ Build Tools, WebView2 Runtime, Node.js 22, and npm. Run the following commands in PowerShell from the repository root. The packaging script replaces `Orbit.exe` in that directory.
 
 ```powershell
 npm ci
@@ -47,16 +92,16 @@ powershell.exe -NoProfile -File .\login-smoke.ps1 -Build release
 powershell.exe -NoProfile -File .\accounts-smoke.ps1 -Build release
 ```
 
-Các kiểm thử có đánh dấu `ignored` cần bản release, CLI đã đăng nhập và tài khoản đang hoạt động trong Orbit. Chạy riêng bằng `cargo test --manifest-path src-tauri/Cargo.toml --locked -- --ignored --test-threads=1`.
+The Tauri build remaps local Rust source paths to `/build`. Running `cargo build` directly bypasses that configuration. The packaging script checks for local paths before replacing the executable.
 
-Sau khi đóng gói, có thể dùng `cargo clean --manifest-path src-tauri/Cargo.toml` để xóa kết quả biên dịch Rust. Lần build tiếp theo sẽ biên dịch lại các thư viện.
+The three ignored tests require a release build, a signed-in CLI, and an active Orbit account. Run them separately with `cargo test --manifest-path src-tauri/Cargo.toml --locked -- --ignored --test-threads=1`.
 
-## Giấy phép
+After packaging, `cargo clean --manifest-path src-tauri/Cargo.toml` removes Rust build artifacts. The next build recompiles dependencies.
 
-Copyright © 2026 Duy Thiết. Mã nguồn Orbit được phát hành theo [GNU GPL phiên bản 3](LICENSE) (`GPL-3.0-only`).
+</details>
 
-Khi phân phối bản thực thi, hãy cung cấp mã nguồn tương ứng theo GPLv3. Các biểu tượng bên thứ ba giữ [giấy phép và thông tin ghi công riêng](public/brands/SOURCES.txt).
+## License and credits
 
-## Ghi nhận
+Developed by **Duy Thiết** · Copyright © 2026 · [GNU GPL version 3 only](LICENSE)
 
-Phát triển bởi Duy Thiết. Thiết kế tham khảo [CC Switch](https://github.com/farion1231/cc-switch) và 9Router. Nguồn biểu tượng và giấy phép nằm trong [public/brands](public/brands/SOURCES.txt).
+When distributing binaries, provide the corresponding source under GPLv3. Third-party logos retain their [original licenses and attribution](public/brands/SOURCES.txt). The interface draws inspiration from [CC Switch](https://github.com/farion1231/cc-switch) and 9Router.
