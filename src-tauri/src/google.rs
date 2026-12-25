@@ -1,0 +1,1208 @@
+use super::*;
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Write},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::io::{AsyncBufReadExt, BufReader as AsyncBufReader};
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct Card {
+    email: String,
+    #[serde(default)]
+    manual_plan: String,
+    #[serde(default)]
+    plan: String,
+    #[serde(default)]
+    plan_locked: bool,
+    #[serde(default)]
+    plan_samples: Vec<f64>,
+    #[serde(default)]
+    anchor: Option<google_plan::QuotaAnchor>,
+    #[serde(default)]
+    detected_plan: String,
+    #[serde(default)]
+    plan_tier: String,
+    #[serde(default)]
+    plan_checked_at: u64,
+    #[serde(default)]
+    profile: String,
+    #[serde(default)]
+    rows: Vec<Value>,
+    #[serde(default)]
+    at: u64,
+}
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct Book {
+    #[serde(default)]
+    active: String,
+    #[serde(default)]
+    list: Vec<Card>,
+}
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct AgySnapshot {
+    captured_at: u64,
+    #[serde(default)]
+    creds: Vec<wincred::CredBlob>,
+    #[serde(default)]
+    unified_session: Option<Vec<u8>>,
+}
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct AgySessionVault {
+    #[serde(default)]
+    entries: BTreeMap<String, AgySnapshot>,
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn unified_session_path(home: &Path) -> PathBuf {
+    home.join(".gemini/antigravity-unified-session")
+}
+
+fn read_agy_vault(dir: &Path) -> R<AgySessionVault> {
+    Ok(load::<AgySessionVault>(&dir.join("agy_sessions.dat"))?.unwrap_or_default())
+}
+
+fn save_agy_vault(dir: &Path, vault: &AgySessionVault) -> R<()> {
+    save(&dir.join("agy_sessions.dat"), vault)
+}
+
+fn snapshot_has_data(snap: &AgySnapshot) -> bool {
+    !snap.creds.is_empty() || snap.unified_session.as_ref().is_some_and(|b| !b.is_empty())
+}
+
+fn capture_live_snapshot(home: &Path) -> Option<AgySnapshot> {
+    let creds = wincred::capture_agy_creds();
+    let unified_session = if std::env::var("ORBIT_NO_WINCRED").is_ok_and(|v| v == "1") {
+        None
+    } else {
+        fs::read(unified_session_path(home)).ok()
+    };
+    let snap = AgySnapshot {
+        captured_at: unix_secs(),
+        creds,
+        unified_session,
+    };
+    snapshot_has_data(&snap).then_some(snap)
+}
+
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> R<()> {
+    let parent = path.parent().ok_or("Đường dẫn phiên không hợp lệ")?;
+    fs::create_dir_all(parent).map_err(|_| "Không tạo được thư mục .gemini")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|_| "Không tạo được tệp tạm")?;
+    tmp.write_all(bytes)
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|_| "Không ghi được phiên thống nhất")?;
+    tmp.persist(path)
+        .map_err(|_| "Không cập nhật được tệp phiên thống nhất")?;
+    Ok(())
+}
+
+fn restore_live_snapshot(home: &Path, snap: &AgySnapshot) -> R<()> {
+    if !snap.creds.is_empty() {
+        wincred::restore_agy_creds(&snap.creds)?;
+    }
+    let path = unified_session_path(home);
+    if std::env::var("ORBIT_NO_WINCRED").is_ok_and(|v| v == "1") {
+        return Ok(());
+    }
+    if let Some(bytes) = &snap.unified_session {
+        write_atomic_bytes(&path, bytes)?;
+    } else if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    Ok(())
+}
+
+fn clear_local_slot(home: &Path) {
+    wincred::delete_agy_creds();
+    if std::env::var("ORBIT_NO_WINCRED").is_ok_and(|v| v == "1") {
+        return;
+    }
+    let path = unified_session_path(home);
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+}
+
+fn auto_capture_live(dir: &Path, home: &Path, active: &str) -> R<()> {
+    if active.is_empty() {
+        return Ok(());
+    }
+    let Some(snap) = capture_live_snapshot(home) else {
+        return Ok(());
+    };
+    let mut vault = read_agy_vault(dir)?;
+    vault.entries.insert(active.to_ascii_lowercase(), snap);
+    save_agy_vault(dir, &vault)
+}
+
+fn known_plan(card: &Card) -> Option<&'static str> {
+    google_plan::normalize(&card.plan_tier)
+        .or_else(|| google_plan::normalize(&card.detected_plan))
+        .or_else(|| {
+            card.rows.iter().find_map(|row| {
+                row["subscription"]
+                    .as_str()
+                    .and_then(google_plan::normalize)
+            })
+        })
+}
+
+fn enriched_list(book: &Book, vault: &AgySessionVault) -> Vec<Value> {
+    let dir = user_data().ok();
+    let info = dir.as_deref().map(identities).unwrap_or_default();
+    book.list
+        .iter()
+        .map(|card| {
+            let entry = matching(&info, card);
+            let snap = vault.entries.get(&card.email.to_ascii_lowercase());
+            json!({
+                "email": card.email,
+                "profile": card.profile,
+                "display_name":entry.map(|e|&e.gaia_name),
+                "profile_name":entry.map(|e|&e.name),
+                "avatar":entry.and_then(|e|picture(dir.as_deref()?,&card.profile,e)),
+                "manual_plan": card.manual_plan,
+                "plan":card.plan,"plan_locked":card.plan_locked,
+                "detected_plan": known_plan(card),
+                "plan_checked_at": card.plan_checked_at,
+                "rows": card.rows,
+                "at": card.at,
+                "has_snapshot": snap.is_some_and(snapshot_has_data),
+                "captured_at": snap.map(|s| s.captured_at).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+pub fn cli() -> R<PathBuf> {
+    let local = folder("LOCALAPPDATA")?;
+    let home = folder("USERPROFILE")?;
+    [
+        local.join("agy/bin/agy.exe"),
+        local.join("OrbitDirect/bin/agy.exe"),
+        home.join(".gemini/bin/agy.exe"),
+        home.join(".local/bin/agy.exe"),
+        home.join(".gemini/antigravity/bin/agy.exe"),
+        local.join("Programs/Antigravity/resources/bin/agy.exe"),
+        local.join("Programs/Antigravity CLI/agy.exe"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .ok_or("Cần cài Antigravity CLI của Google để đăng nhập và đọc hạn mức.".into())
+}
+
+pub fn chrome() -> R<PathBuf> {
+    ["ProgramFiles", "LOCALAPPDATA", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(|k| folder(k).ok())
+        .map(|d| d.join("Google/Chrome/Application/chrome.exe"))
+        .find(|p| p.is_file())
+        .ok_or("Không tìm thấy Google Chrome".into())
+}
+
+pub fn valid_profile(s: &str) -> bool {
+    s == "Default"
+        || s.strip_prefix("Profile ")
+            .is_some_and(|n| !n.is_empty() && n.len() < 8 && n.bytes().all(|x| x.is_ascii_digit()))
+}
+
+fn user_data() -> R<PathBuf> {
+    Ok(folder("LOCALAPPDATA")?.join("Google/Chrome/User Data"))
+}
+
+pub fn check_profile(s: &str) -> R<()> {
+    if !valid_profile(s) || !user_data()?.join(s).is_dir() {
+        return Err("Hồ sơ Chrome không còn tồn tại. Chọn hồ sơ khác.".into());
+    }
+    Ok(())
+}
+
+#[path = "google_plan.rs"]
+mod google_plan;
+pub(crate) mod plan_tier;
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Entry {
+    name: String,
+    user_name: String,
+    gaia_name: String,
+    gaia_picture_file_name: String,
+}
+fn identities(dir: &Path) -> BTreeMap<String, Entry> {
+    #[derive(Deserialize)]
+    struct State {
+        profile: Info,
+    }
+    #[derive(Deserialize)]
+    struct Info {
+        info_cache: std::collections::BTreeMap<String, Entry>,
+    }
+    fs::File::open(dir.join("Local State"))
+        .ok()
+        .and_then(|file| serde_json::from_reader::<_, State>(BufReader::new(file)).ok())
+        .map(|s| s.profile.info_cache)
+        .unwrap_or_default()
+}
+fn matching<'a>(info: &'a BTreeMap<String, Entry>, card: &Card) -> Option<&'a Entry> {
+    info.get(&card.profile).filter(|e| {
+        valid_profile(&card.profile)
+            && !card.email.is_empty()
+            && e.user_name.eq_ignore_ascii_case(&card.email)
+    })
+}
+fn picture(dir: &Path, id: &str, e: &Entry) -> Option<String> {
+    use base64::Engine;
+    use std::{io::Read, os::windows::fs::MetadataExt};
+    const FILE: &str = "Google Profile Picture.png";
+    if !valid_profile(id) || e.gaia_picture_file_name != FILE {
+        return None;
+    }
+    let folder = dir.join(id);
+    let path = folder.join(FILE);
+    for part in [dir, folder.as_path(), path.as_path()] {
+        if fs::symlink_metadata(part).ok()?.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(524289)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 524288 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        return None;
+    }
+    for offset in [16, 20] {
+        if !(1..=2048).contains(&u32::from_be_bytes(
+            bytes.get(offset..offset + 4)?.try_into().ok()?,
+        )) {
+            return None;
+        }
+    }
+    Some(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+#[tauri::command]
+pub fn chrome_profiles() -> R<Vec<Value>> {
+    let dir = user_data()?;
+    let info = identities(&dir);
+    let mut rows = vec![];
+    for e in fs::read_dir(&dir)
+        .map_err(|_| "Chưa có dữ liệu Chrome")?
+        .flatten()
+    {
+        let id = e.file_name().to_string_lossy().into_owned();
+        if valid_profile(&id) && e.path().is_dir() {
+            let item = info.get(&id);
+            rows.push(
+                json!({"id":id,"name":item.map(|e|&e.name),"email":item.map(|e|&e.user_name)}),
+            );
+        }
+    }
+    rows.sort_by_key(|r| r["id"].to_string());
+    Ok(rows)
+}
+
+pub fn browse(profile: &str, url: &str) -> R<()> {
+    check_profile(profile)?;
+    Command::new(chrome()?)
+        .arg(format!("--profile-directory={profile}"))
+        .arg("--new-window")
+        .arg(url)
+        .spawn()
+        .map_err(|_| "Không mở được Chrome")?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_chrome(profile: String) -> R<()> {
+    browse(&profile, "https://accounts.google.com/AccountChooser")
+}
+
+fn email_ok(s: &str) -> bool {
+    s.len() <= 200
+        && s.is_ascii()
+        && !s.contains(char::is_whitespace)
+        && s.split_once('@')
+            .is_some_and(|(a, b)| !a.is_empty() && b.contains('.') && !b.contains('@'))
+}
+
+fn signed_email(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .map(|s| s.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !"._+-@".contains(c)))
+        .find(|s| email_ok(s))
+        .map(str::to_ascii_lowercase)
+}
+
+async fn command(exe: &Path, args: &[&str]) -> R<std::process::Output> {
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.args(args)
+        .current_dir(folder("USERPROFILE")?)
+        .stdin(Stdio::null())
+        .creation_flags(0x08000000)
+        .kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| "Hết thời gian chờ agy")?
+        .map_err(|_| "Không chạy được agy".into())
+}
+
+pub(super) async fn status(exe: &Path) -> R<String> {
+    let out = command(exe, &["login", "--status"]).await?;
+    if out.status.code() == Some(1) {
+        return Ok(String::new());
+    }
+    if !out.status.success() {
+        return Err("Không xác định được phiên Google".into());
+    }
+    signed_email(&format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ))
+    .ok_or("CLI không trả email. Không thể gán hạn mức.".into())
+}
+
+fn card<'a>(list: &'a mut Vec<Card>, email: &str) -> &'a mut Card {
+    let i = list
+        .iter()
+        .position(|x| x.email.eq_ignore_ascii_case(email))
+        .unwrap_or_else(|| {
+            list.push(Card {
+                email: email.into(),
+                ..Default::default()
+            });
+            list.len() - 1
+        });
+    &mut list[i]
+}
+
+fn set_manual_plan(book: &mut Book, email: &str, choice: Option<&str>) -> R<()> {
+    let target = book
+        .list
+        .iter_mut()
+        .find(|c| c.email.eq_ignore_ascii_case(email))
+        .ok_or("Tài khoản không còn tồn tại.")?;
+    let choice = choice
+        .ok_or("Gói đăng ký không hợp lệ.")?
+        .to_ascii_lowercase();
+    if !matches!(choice.as_str(), "" | "free" | "pro" | "ultra") {
+        return Err("Gói đăng ký không hợp lệ.".into());
+    }
+    target.plan_locked = !choice.is_empty();
+    target.manual_plan = google_plan::normalize(&choice).unwrap_or_default().into();
+    target.plan = choice;
+    target.anchor = None;
+    if !target.plan_locked {
+        target.plan = known_plan(target).unwrap_or_default().to_ascii_lowercase();
+        if google_plan::normalize(&target.plan_tier).is_none() {
+            google_plan::infer(target, None);
+        }
+    }
+    Ok(())
+}
+
+fn update_quota(
+    list: &mut Vec<Card>,
+    before: &str,
+    after: &str,
+    rows: Vec<Value>,
+    cost: Option<f64>,
+) -> R<()> {
+    if before.is_empty() || before != after {
+        return Err("Tài khoản vừa thay đổi. Đã bỏ kết quả để tránh gán nhầm.".into());
+    }
+    for other in list.iter_mut().filter(|c| c.email != before) {
+        other.anchor = None
+    }
+    let x = card(list, before);
+    x.at = unix_secs();
+    x.rows = rows;
+    if !x.plan_locked && google_plan::normalize(&x.plan_tier).is_none() {
+        google_plan::infer(x, cost);
+        if let Some(tier) = x
+            .rows
+            .iter()
+            .find_map(|r| google_plan::normalize(r["subscription"].as_str()?))
+        {
+            x.detected_plan = tier.into();
+            x.plan = tier.to_ascii_lowercase();
+        }
+        x.plan_checked_at = x.at;
+    }
+    Ok(())
+}
+
+async fn refresh_usage(list: &mut Vec<Card>, exe: &Path, home: &Path, email: &str) -> R<()> {
+    let rows = tools::quota(exe, home).await?;
+    let home = home.to_owned();
+    let cost = tokio::task::spawn_blocking(move || google_plan::estimate_local_gemini_cost(&home))
+        .await
+        .map_err(|_| "Không đọc được bộ đếm token.")?;
+    let after = status(exe).await?;
+    update_quota(list, email, &after, rows, Some(cost))
+}
+
+// The status line authenticates its own email. Recheck the CLI after the
+// probe as well, in case an external login changed the active account.
+async fn capture_plan_tier(list: &mut [Card], exe: &Path, email: &str) {
+    if !email_ok(email) {
+        return;
+    }
+    let Some(plan) = plan_tier::detect(exe, email).await else {
+        return;
+    };
+    if let Ok(after) = status(exe).await {
+        apply_plan_tier(list, email, &after, plan);
+    }
+}
+
+fn apply_plan_tier(list: &mut [Card], email: &str, after: &str, tier: &str) {
+    if !email_ok(email) || !email.eq_ignore_ascii_case(after) {
+        return;
+    }
+    let Some(plan) = google_plan::normalize(tier) else {
+        return;
+    };
+    let Some(c) = list
+        .iter_mut()
+        .find(|c| c.email.eq_ignore_ascii_case(email))
+    else {
+        return;
+    };
+    c.plan_tier = plan.into();
+    c.plan_checked_at = unix_secs();
+    if !c.plan_locked {
+        c.plan = plan.to_ascii_lowercase();
+    }
+}
+
+fn activate(book: &mut Book, email: &str) {
+    if book.active != email {
+        for c in &mut book.list {
+            c.anchor = None
+        }
+        book.active = email.into();
+    }
+}
+
+fn data_dir() -> R<PathBuf> {
+    let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
+    fs::create_dir_all(&dir).map_err(|_| "Không tạo được thư mục Orbit")?;
+    Ok(dir)
+}
+
+fn read_book(dir: &Path) -> R<Book> {
+    let mut book = load_book(dir)?;
+    for c in &mut book.list {
+        if c.plan.is_empty() {
+            if let Some(manual) = google_plan::normalize(&c.manual_plan) {
+                c.plan = manual.to_ascii_lowercase();
+                c.plan_locked = true
+            } else {
+                c.plan = known_plan(c).unwrap_or_default().to_ascii_lowercase();
+                if c.plan.is_empty() {
+                    google_plan::infer(c, None)
+                }
+            }
+        }
+    }
+    Ok(book)
+}
+fn load_book(dir: &Path) -> R<Book> {
+    let db = dir.join("google.dat");
+    if !db.exists() {
+        let mut book = Book::default();
+        for label in load::<Vec<String>>(&dir.join("accounts.dat"))?.unwrap_or_default() {
+            if email_ok(&label) {
+                card(&mut book.list, &label.to_ascii_lowercase());
+            }
+        }
+        return Ok(book);
+    }
+    let raw = load::<Value>(&db)?.ok_or("Không đọc được kho Google")?;
+    if raw.is_array() {
+        let list: Vec<Card> =
+            serde_json::from_value(raw).map_err(|_| "Dữ liệu tài khoản Google không hợp lệ")?;
+        return Ok(Book {
+            list,
+            ..Default::default()
+        });
+    }
+    serde_json::from_value(raw).map_err(|_| "Dữ liệu tài khoản Google không hợp lệ".into())
+}
+
+fn save_book(dir: &Path, book: &Book) -> R<()> {
+    save(&dir.join("google.dat"), book)
+}
+
+fn order_book(book: &mut Book) {
+    let active = book.active.clone();
+    book.list.sort_by_key(|x| x.email != active);
+}
+
+fn guard() -> R<fs::File> {
+    let dir = data_dir()?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("google.lock"))
+        .map_err(|_| "Không mở được kho Google")?;
+    fs2::FileExt::try_lock_exclusive(&file)
+        .map_err(|_| "Đang xử lý tài khoản. Hãy đợi thao tác trước hoàn tất.".to_string())?;
+    Ok(file)
+}
+
+async fn restart_agy_server_best_effort(exe: &Path) {
+    let mut check = tokio::process::Command::new(exe);
+    check
+        .args(["server", "status"])
+        .stdin(Stdio::null())
+        .creation_flags(0x08000000)
+        .kill_on_drop(true);
+    if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), check.output()).await {
+        if out.status.success() {
+            let mut restart = tokio::process::Command::new(exe);
+            restart
+                .args(["server", "restart"])
+                .stdin(Stdio::null())
+                .creation_flags(0x08000000)
+                .kill_on_drop(true);
+            let _ = tokio::time::timeout(Duration::from_secs(5), restart.output()).await;
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn google_accounts(
+    op: String,
+    email: String,
+    profile: String,
+    subscription: Option<String>,
+) -> R<Value> {
+    let _guard = guard()?;
+    let dir = data_dir()?;
+    let home = folder("USERPROFILE")?;
+    let mut book = read_book(&dir)?;
+    let email = email.trim().to_ascii_lowercase();
+    let mut notice = String::new();
+    let live = match cli() {
+        Ok(p) => match status(&p).await {
+            Ok(active) => Some(active),
+            Err(e) => {
+                notice = e;
+                None
+            }
+        },
+        Err(e) => {
+            notice = e;
+            None
+        }
+    };
+    if let Some(active) = &live {
+        activate(&mut book, active);
+        if !active.is_empty() {
+            card(&mut book.list, active);
+            if matches!(op.as_str(), "read" | "refresh") {
+                auto_capture_live(&dir, &home, active)?;
+            }
+        }
+    }
+    let mut active = live.clone().unwrap_or_default();
+    match op.as_str() {
+        "read" => {}
+        "set_plan" => {
+            set_manual_plan(
+                &mut book,
+                &email,
+                subscription.as_deref().or(Some(&profile)),
+            )?;
+        }
+        "link" => {
+            if !email_ok(&email) {
+                return Err("Nhập email Google hợp lệ".into());
+            }
+            check_profile(&profile)?;
+            card(&mut book.list, &email).profile = profile;
+        }
+        "capture" => {
+            if active.is_empty() {
+                return Err("Chưa có tài khoản agy nào đang đăng nhập để lưu phiên.".into());
+            }
+            let Some(snap) = capture_live_snapshot(&home) else {
+                return Err(
+                    "Không tìm thấy phiên agy trong Windows Credential Manager hoặc tệp phiên thống nhất."
+                        .into(),
+                );
+            };
+            let mut vault = read_agy_vault(&dir)?;
+            vault.entries.insert(active.clone(), snap);
+            save_agy_vault(&dir, &vault)?;
+        }
+        "quick_switch" => {
+            if !email_ok(&email) {
+                return Err("Email không hợp lệ.".into());
+            }
+            let exe = cli()?;
+            let mut vault = read_agy_vault(&dir)?;
+            let target_snap = vault
+                .entries
+                .get(&email)
+                .cloned()
+                .filter(snapshot_has_data)
+                .ok_or(
+                    "Tài khoản này chưa lưu phiên. Hãy bấm Chuyển để đăng nhập tự động qua Chrome lần đầu."
+                        .to_string(),
+                )?;
+            // Save the outgoing account before changing the credential slot.
+            let prev_snap = capture_live_snapshot(&home);
+            if !active.is_empty() {
+                let ps = prev_snap.as_ref().ok_or("Không lưu được phiên hiện tại.")?;
+                vault.entries.insert(active.clone(), ps.clone());
+                save_agy_vault(&dir, &vault)?;
+            }
+            restore_live_snapshot(&home, &target_snap)?;
+            restart_agy_server_best_effort(&exe).await;
+            let verified = status(&exe).await.unwrap_or_default();
+            if !verified.eq_ignore_ascii_case(&email) {
+                if let Some(ps) = &prev_snap {
+                    restore_live_snapshot(&home, ps)?;
+                    restart_agy_server_best_effort(&exe).await;
+                }
+                return Err(
+                    "Phiên đã lưu của tài khoản này đã hết hạn hoặc bị thu hồi. Hãy bấm đăng nhập lại qua Chrome."
+                        .into(),
+                );
+            }
+            active = verified.clone();
+            activate(&mut book, &verified);
+            card(&mut book.list, &verified);
+            capture_plan_tier(&mut book.list, &exe, &verified).await;
+            if refresh_usage(&mut book.list, &exe, &home, &verified)
+                .await
+                .is_err()
+            {
+                notice = format!(
+                    "Đã chuyển sang {verified} (giữ nguyên phiên cũ). Chưa đọc được hạn mức mới."
+                );
+            }
+        }
+        "remove" => {
+            if email == active || email == book.active {
+                return Err("Không thể gỡ tài khoản CLI hiện tại".into());
+            }
+            book.list.retain(|x| x.email != email);
+            let mut vault = read_agy_vault(&dir)?;
+            if vault.entries.remove(&email).is_some() {
+                save_agy_vault(&dir, &vault)?;
+            }
+        }
+        "refresh" => {
+            if email != active || email.is_empty() {
+                return Err(
+                    "Chỉ có thể cập nhật tài khoản đang đăng nhập CLI. Hãy đọc lại trạng thái."
+                        .into(),
+                );
+            }
+            let exe = cli()?;
+            if let Err(error) = refresh_usage(&mut book.list, &exe, &home, &active).await {
+                save_book(&dir, &book)?;
+                return Err(error);
+            }
+        }
+        _ => return Err("Thao tác không hợp lệ".into()),
+    }
+    order_book(&mut book);
+    save_book(&dir, &book)?;
+    let vault = read_agy_vault(&dir)?;
+    Ok(json!({
+        "list": enriched_list(&book, &vault),
+        "active": active,
+        "notice": notice,
+    }))
+}
+
+fn google_url(line: &str) -> Option<String> {
+    let candidate = line
+        .split_whitespace()
+        .map(|s| s.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')')))
+        .find(|s| s.starts_with("https://accounts.google.com/"))?;
+    let url = reqwest::Url::parse(candidate).ok()?;
+    (url.host_str() == Some("accounts.google.com")
+        && url.scheme() == "https"
+        && url.port().is_none())
+    .then(|| url.to_string())
+}
+
+fn output<Rd: std::io::Read>(source: Rd, profile: &str, opened: Arc<AtomicBool>) {
+    let mut buffer = Vec::new();
+    let mut reader = BufReader::new(source);
+    loop {
+        buffer.clear();
+        if !matches!(reader.read_until(b'\n', &mut buffer), Ok(n) if n > 0) {
+            break;
+        }
+        let _ = std::io::stdout().write_all(&buffer);
+        if let Some(url) = google_url(&String::from_utf8_lossy(&buffer)) {
+            if !opened.swap(true, Ordering::SeqCst) {
+                let _ = browse(profile, &url);
+            }
+        }
+    }
+}
+
+// agy 1.6.4 searches PATH for rundll32 to launch the default browser.
+// Keep its loopback callback (unlike --no-browser), but let Orbit alone
+// open the sign-in URL in the linked Chrome profile. Only this child
+// gets an empty PATH. Both agy and Chrome are resolved by absolute path.
+fn login_command(exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.arg("login")
+        .env("PATH", "")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+pub fn terminal(profile: &str) {
+    use windows_sys::Win32::System::Console::AllocConsole;
+    if check_profile(profile).is_err() || unsafe { AllocConsole() } == 0 {
+        return;
+    }
+    let Ok(exe) = cli() else { return };
+    let Ok(mut child) = login_command(&exe).spawn() else {
+        return;
+    };
+    let opened = Arc::new(AtomicBool::new(false));
+    let other = opened.clone();
+    let err = child.stderr.take().unwrap();
+    let out = child.stdout.take().unwrap();
+    std::thread::scope(|s| {
+        s.spawn(move || output(err, profile, other));
+        output(out, profile, opened);
+    });
+    let _ = child.wait();
+}
+
+async fn run_agy_auto_callback(exe: &Path, home: &Path, profile: &str) -> R<()> {
+    let mut child = tokio::process::Command::from(login_command(exe))
+        .current_dir(home)
+        .creation_flags(0x08000000)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "Không khởi chạy được agy login.")?;
+
+    let opened = Arc::new(AtomicBool::new(false));
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    fn spawn_pump<S: tokio::io::AsyncRead + Unpin + Send + 'static>(
+        stream: S,
+        opened: Arc<AtomicBool>,
+        prof: String,
+    ) {
+        tokio::spawn(async move {
+            let mut lines = AsyncBufReader::new(stream).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(url) = google_url(&line) {
+                    if !opened.swap(true, Ordering::SeqCst) {
+                        let _ = browse(&prof, &url);
+                    }
+                }
+            }
+        });
+    }
+
+    if let Some(out) = stdout {
+        spawn_pump(out, opened.clone(), profile.to_owned());
+    }
+    if let Some(err) = stderr {
+        spawn_pump(err, opened.clone(), profile.to_owned());
+    }
+
+    match tokio::time::timeout(Duration::from_secs(180), child.wait()).await {
+        Ok(Ok(exit)) if exit.success() => Ok(()),
+        Ok(_) => Err("Quá trình đăng nhập gặp lỗi.".into()),
+        Err(_) => {
+            let _ = child.kill().await;
+            Err("Hết thời gian chờ xác nhận trên Chrome (180s).".into())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn google_login(profile: String, expected: String, confirmed: bool) -> R<String> {
+    let _guard = guard()?;
+    check_profile(&profile)?;
+    chrome()?;
+    let exe = cli()?;
+    let home = folder("USERPROFILE")?;
+    let active = status(&exe).await?;
+    if !confirmed || (!expected.is_empty() && active != expected) {
+        return Err("Trạng thái đăng nhập đã thay đổi. Hãy tải lại.".into());
+    }
+    let dir = data_dir()?;
+    // Verify both stores before changing the active session.
+    let mut book = read_book(&dir)?;
+    let mut vault = read_agy_vault(&dir)?;
+    let prev_snap = capture_live_snapshot(&home);
+    if !active.is_empty() {
+        if let Some(ps) = &prev_snap {
+            vault.entries.insert(active.clone(), ps.clone());
+            save_agy_vault(&dir, &vault)?;
+            clear_local_slot(&home);
+        } else {
+            return Err("Không lưu được phiên hiện tại.".into());
+        }
+    } else {
+        clear_local_slot(&home);
+    }
+
+    let login_res = run_agy_auto_callback(&exe, &home, &profile).await;
+    restart_agy_server_best_effort(&exe).await;
+    let account = status(&exe).await.unwrap_or_default();
+
+    if login_res.is_err() || account.is_empty() {
+        // Roll back previous session so user NEVER loses an already signed-in account
+        if let Some(ps) = &prev_snap {
+            restore_live_snapshot(&home, ps)?;
+            restart_agy_server_best_effort(&exe).await;
+        }
+        return Err(login_res
+            .err()
+            .unwrap_or_else(|| "Chưa hoàn tất đăng nhập (đã giữ lại phiên trước đó).".into()));
+    }
+
+    activate(&mut book, &account);
+    card(&mut book.list, &account).profile = profile;
+    capture_plan_tier(&mut book.list, &exe, &account).await;
+    order_book(&mut book);
+    save_book(&dir, &book)?;
+    auto_capture_live(&dir, &home, &account)?;
+    Ok(account)
+}
+
+#[test]
+#[ignore = "Live read-only test; requires a signed-in official CLI"]
+fn live_quota_read_only() {
+    tauri::async_runtime::block_on(async {
+        let path = cli().unwrap();
+        let current = status(&path).await.unwrap();
+        assert!(email_ok(&current));
+        let rows = tools::quota(&path, &folder("USERPROFILE").unwrap())
+            .await
+            .unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|r| r["left"]
+            .as_f64()
+            .is_some_and(|v| (0.0..=100.0).contains(&v))));
+        let mut list = vec![];
+        update_quota(
+            &mut list,
+            &current,
+            &status(&path).await.unwrap(),
+            rows,
+            None,
+        )
+        .unwrap();
+        assert_eq!(list.len(), 1);
+    })
+}
+
+#[test]
+fn unified_snapshot_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let vault_dir = dir.path().join("vault");
+    fs::create_dir_all(home.join(".gemini")).unwrap();
+    fs::create_dir_all(&vault_dir).unwrap();
+
+    let path = unified_session_path(&home);
+    fs::write(&path, b"session-a-bytes").unwrap();
+    let snap = AgySnapshot {
+        captured_at: 123,
+        creds: vec![wincred::CredBlob {
+            target: "gemini:antigravity-unified".into(),
+            user_name: String::new(),
+            persist: 2,
+            blob: b"opaque-blob".to_vec(),
+        }],
+        unified_session: fs::read(&path).ok(),
+    };
+    let mut vault = AgySessionVault::default();
+    vault.entries.insert("a@example.com".into(), snap.clone());
+    save_agy_vault(&vault_dir, &vault).unwrap();
+
+    let loaded = read_agy_vault(&vault_dir).unwrap();
+    let got = loaded.entries.get("a@example.com").unwrap();
+    assert!(snapshot_has_data(got));
+    assert_eq!(
+        got.unified_session.as_deref(),
+        Some(b"session-a-bytes".as_slice())
+    );
+    assert_eq!(got.creds[0].target, "gemini:antigravity-unified");
+}
+
+#[test]
+fn book_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = vec![Card {
+        email: "old@example.com".into(),
+        profile: "Default".into(),
+        rows: vec![json!({"left":50})],
+        at: 7,
+        ..Default::default()
+    }];
+    save(&dir.path().join("google.dat"), &old).unwrap();
+    let migrated = read_book(dir.path()).unwrap();
+    assert!(migrated.active.is_empty());
+    assert_eq!(migrated.list[0].email, "old@example.com");
+    let mut book = Book {
+        active: "new@example.com".into(),
+        list: migrated.list.clone(),
+    };
+    card(&mut book.list, "new@example.com");
+    book.list.push(Card {
+        email: "stale@example.com".into(),
+        profile: "Profile 1".into(),
+        rows: vec![],
+        at: 0,
+        ..Default::default()
+    });
+    order_book(&mut book);
+    save_book(dir.path(), &book).unwrap();
+    let loaded = read_book(dir.path()).unwrap();
+    assert_eq!(loaded.active, "new@example.com");
+    assert_eq!(loaded.list[0].email, "new@example.com");
+    let legacy = json!({"active":"legacy@example.com","list":[],"quick_hidden":true});
+    save(&dir.path().join("google.dat"), &legacy).unwrap();
+    let parsed = read_book(dir.path()).unwrap();
+    assert_eq!(parsed.active, "legacy@example.com");
+    assert!(parsed.list.is_empty());
+}
+
+#[test]
+fn identity_checks() {
+    assert_eq!(
+        signed_email("Signed in as User+1@example.com (Google OAuth).").as_deref(),
+        Some("user+1@example.com")
+    );
+    assert!(!valid_profile("Profile 1/../../"));
+    assert!(valid_profile("Default"));
+    assert!(google_url("https://accounts.google.com.evil.example/").is_none());
+    assert!(google_url("Go to https://accounts.google.com/o/oauth2/auth?test=1").is_some());
+    let mut list = vec![];
+    assert!(update_quota(&mut list, "a", "b", vec![], None).is_err());
+    assert!(list.is_empty());
+    update_quota(&mut list, "a", "a", vec![json!(1)], None).unwrap();
+    update_quota(&mut list, "b", "b", vec![json!(2)], None).unwrap();
+    assert_eq!(list[0].rows[0], 1);
+    assert_eq!(list[1].rows[0], 2)
+}
+
+#[test]
+fn plan_selection_survives_quota_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book: Book = serde_json::from_value(json!({
+        "list": [{"email":"first@example.com"}, {"email":"second@example.com"}]
+    }))
+    .unwrap();
+    let email = "first@example.com";
+    assert!(set_manual_plan(&mut book, email, None).is_err());
+    assert!(set_manual_plan(&mut book, "missing@example.com", Some("Pro")).is_err());
+    set_manual_plan(&mut book, email, Some("Ultra")).unwrap();
+    update_quota(
+        &mut book.list,
+        email,
+        email,
+        vec![json!({"left": 50})],
+        None,
+    )
+    .unwrap();
+    save_book(dir.path(), &book).unwrap();
+    let mut loaded = read_book(dir.path()).unwrap();
+    let list = enriched_list(&loaded, &AgySessionVault::default());
+    assert_eq!(list[0]["manual_plan"], "Ultra");
+    assert!(list[0]["detected_plan"].is_null());
+    assert_eq!(list[1]["manual_plan"], "");
+    set_manual_plan(&mut loaded, email, Some("")).unwrap();
+    assert!(loaded.list[0].manual_plan.is_empty());
+}
+
+#[test]
+fn automatic_plan_is_bound_to_verified_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::default();
+    let a = "one@example.com";
+    let b = "two@example.com";
+    card(&mut book.list, a);
+    card(&mut book.list, b);
+    set_manual_plan(&mut book, a, Some("Free")).unwrap();
+    let rows = vec![json!({"subscription":"Pro"})];
+    assert!(update_quota(&mut book.list, a, b, rows.clone(), None).is_err());
+    assert!(known_plan(&book.list[1]).is_none());
+    update_quota(&mut book.list, a, a, rows, None).unwrap();
+    assert_eq!(book.list[0].plan, "free");
+    assert!(book.list[0].plan_locked);
+    set_manual_plan(&mut book, a, Some("")).unwrap();
+    assert_eq!(book.list[0].plan, "pro");
+    assert!(!book.list[0].plan_locked);
+    save_book(dir.path(), &book).unwrap();
+    let loaded = read_book(dir.path()).unwrap();
+    assert_eq!(known_plan(&loaded.list[0]), Some("Pro"));
+    assert!(known_plan(&loaded.list[1]).is_none());
+}
+#[test]
+fn quota_plan_layers() {
+    let mut list = Vec::new();
+    let email = "quota@example.com";
+    let mut rows = tools::buckets(&json!({"groups":[{"name":"Gemini","buckets":[
+ {"id":"gemini-weekly","remaining_fraction":0.9123456789123456,"reset_time":"week"},
+ {"id":"gemini-5h","remaining_fraction":0.92,"reset_time":"hour"}]},
+ {"name":"Claude","buckets":[{"id":"3p-5h","remaining_fraction":0.85}]}]}));
+    assert_eq!(rows[0]["fraction"], 0.9123456789123456);
+    assert_eq!(rows[0]["id"], "gemini-weekly");
+    for (len, tier) in [(1, "free"), (2, "pro_trial"), (3, "paid")] {
+        update_quota(&mut list, email, email, rows[..len].to_vec(), Some(10.)).unwrap();
+        assert_eq!(list[0].plan, tier);
+    }
+    let base = list.clone();
+    rows[0]["fraction"] = json!(0.9023456789123456);
+    for (change, tier) in [(1.5, "pro"), (9., "ultra")] {
+        let mut sample = base.clone();
+        update_quota(&mut sample, email, email, rows.clone(), Some(10. + change)).unwrap();
+        assert_eq!(sample[0].plan, tier);
+        assert_eq!(sample[0].plan_samples.len(), 1);
+    }
+    rows[1]["fraction"] = json!(0.70);
+    update_quota(&mut list, email, email, rows.clone(), Some(10.)).unwrap();
+    assert_eq!(list[0].plan, "ultra");
+    rows[0]["time"] = json!("next");
+    update_quota(&mut list, email, email, rows.clone(), Some(11.5)).unwrap();
+    assert!(list[0].plan_samples.is_empty());
+    list[0].plan_locked = true;
+    update_quota(&mut list, email, email, rows[..1].to_vec(), Some(13.)).unwrap();
+    assert_eq!(list[0].plan, "ultra");
+}
+
+#[test]
+#[ignore = "Read-only comparison of local quota history and the signed-in CLI account"]
+fn live_unlabelled_quota() {
+    tauri::async_runtime::block_on(async {
+        let dir = data_dir().unwrap();
+        let mut book = load_book(&dir).unwrap();
+        let exe = cli().unwrap();
+        let home = folder("USERPROFILE").unwrap();
+        let email = status(&exe).await.unwrap();
+        assert!(!email.is_empty());
+        for c in &mut book.list {
+            c.plan.clear();
+            c.plan_tier.clear();
+            c.manual_plan.clear();
+            c.detected_plan.clear();
+            c.plan_locked = false;
+            for row in &mut c.rows {
+                if let Some(obj) = row.as_object_mut() {
+                    obj.remove("subscription");
+                }
+            }
+        }
+        let rows = tools::quota(&exe, &home).await.unwrap();
+        let cost = google_plan::estimate_local_gemini_cost(&home);
+        let after = status(&exe).await.unwrap();
+        assert!(email == after && email == book.active);
+        update_quota(&mut book.list, &email, &after, rows, Some(cost)).unwrap();
+        let current = book.list.iter().find(|c| c.email == email).unwrap();
+        assert!(!current.plan.is_empty());
+        assert!(current.plan_samples.len() <= 8);
+    });
+}
+
+#[test]
+fn verified_tier_survives_quota_manual_lock_and_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::default();
+    let a = "a@example.com";
+    let b = "b@example.com";
+    card(&mut book.list, a).plan_samples.push(900.);
+    card(&mut book.list, b);
+    apply_plan_tier(&mut book.list, a, b, "Ultra");
+    assert!(book.list.iter().all(|c| c.plan_tier.is_empty()));
+    apply_plan_tier(&mut book.list, a, a, "Google AI Pro");
+    apply_plan_tier(&mut book.list, a, a, "unknown");
+    update_quota(
+        &mut book.list,
+        a,
+        a,
+        vec![json!({"id":"gemini-weekly","subscription":"Free"})],
+        Some(12.),
+    )
+    .unwrap();
+    assert_eq!(book.list[0].plan, "pro");
+    set_manual_plan(&mut book, a, Some("free")).unwrap();
+    apply_plan_tier(&mut book.list, a, a, "Google AI Ultra");
+    assert_eq!(book.list[0].plan, "free");
+    save_book(dir.path(), &book).unwrap();
+    let mut loaded = read_book(dir.path()).unwrap();
+    set_manual_plan(&mut loaded, a, Some("")).unwrap();
+    assert_eq!(loaded.list[0].plan, "ultra");
+    assert_eq!(known_plan(&loaded.list[0]), Some("Ultra"));
+    assert!(loaded.list[1].plan_tier.is_empty());
+}
+
+#[test]
+#[ignore = "Read-only, requires signed-in CLI and release Orbit helper"]
+fn live_verified_tier() {
+    tauri::async_runtime::block_on(async {
+        let exe = cli().unwrap();
+        let before = status(&exe).await.unwrap();
+        assert!(email_ok(&before));
+        let mut book = Book::default();
+        card(&mut book.list, &before);
+        capture_plan_tier(&mut book.list, &exe, &before).await;
+        assert!(status(&exe).await.unwrap() == before);
+        let temp = tempfile::tempdir().unwrap();
+        save_book(temp.path(), &book).unwrap();
+        let saved = read_book(temp.path()).unwrap();
+        assert!(!saved.list[0].plan_tier.is_empty());
+        assert_eq!(saved.list[0].plan_tier, book.list[0].plan_tier);
+    });
+}
+
+#[test]
+fn login_uses_loopback_without_default_browser_launcher() {
+    let original = std::env::var_os("PATH");
+    let cmd = login_command(Path::new(r"C:\Orbit\agy.exe"));
+    assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["login"]);
+    assert!(cmd
+        .get_envs()
+        .any(|(key, value)| key == "PATH" && value.is_some_and(|v| v.is_empty())));
+    assert_eq!(std::env::var_os("PATH"), original);
+}
+
+#[test]
+fn damaged_google_session_store_is_not_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(read_agy_vault(dir.path()).unwrap().entries.is_empty());
+    let path = dir.path().join("agy_sessions.dat");
+    fs::write(&path, b"invalid").unwrap();
+    assert!(read_agy_vault(dir.path()).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"invalid");
+}

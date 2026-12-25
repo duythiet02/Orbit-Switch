@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Orbit chỉ dùng một cửa sổ chính; tài khoản Google nằm trong nội dung ứng dụng.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

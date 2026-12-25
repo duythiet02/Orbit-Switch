@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="512" height="512">
+  <title>Orbit</title>
+  <defs>
+    <radialGradient id="sky" cx=".32" cy=".04" r="1">
+      <stop stop-color="#253f80"/><stop offset=".58" stop-color="#101e47"/><stop offset="1" stop-color="#080e29"/>
+    </radialGradient>
+    <linearGradient id="rim" x2=".4" y2="1">
+      <stop stop-color="#739aff"/><stop offset=".48" stop-color="#263965"/><stop offset="1" stop-color="#26316a"/>
+    </linearGradient>
+    <linearGradient id="loop" x1=".14" y1=".85" x2=".84" y2=".11">
+      <stop stop-color="#0877fa"/><stop offset=".33" stop-color="#29d5ff"/><stop offset=".61" stop-color="#91f5eb"/><stop offset="1" stop-color="#5596ff"/>
+    </linearGradient>
+    <linearGradient id="tail" x1=".1" y1=".7" x2=".98" y2=".16">
+      <stop stop-color="#32cbff"/><stop offset=".32" stop-color="#4971ff"/><stop offset=".65" stop-color="#a481ff"/><stop offset="1" stop-color="#fa9ebd"/>
+    </linearGradient>
+    <linearGradient id="orbit" x1="0" y1=".86" x2="1" y2=".24">
+      <stop stop-color="#45eaff"/><stop offset=".32" stop-color="#edffff"/><stop offset=".61" stop-color="#cec2ff"/><stop offset=".85" stop-color="#ff9471"/><stop offset="1" stop-color="#ffce76"/>
+    </linearGradient>
+    <linearGradient id="star" x2=".3" y2="1">
+      <stop stop-color="#fff"/><stop offset=".5" stop-color="#ecffff"/><stop offset="1" stop-color="#94c8ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="61" fill="url(#sky)" stroke="url(#rim)" stroke-width="4"/>
+  <path d="M61 149C25 180 15 216 69 203M184 56C238 38 239 68 197 108" fill="none" stroke="url(#orbit)" stroke-width="9" stroke-linecap="round"/>
+  <path d="M74 195A84 84 0 1 1 202 87C178 51 121 48 90 83C64 112 64 155 91 186Z" fill="url(#loop)"/>
+  <path d="M192 81C224 111 218 165 185 193C150 222 104 218 69 190C110 200 151 196 174 158C190 132 191 105 183 83Z" fill="url(#tail)"/>
+  <path d="M29 192C31 209 71 192 112 170C167 141 222 87 226 63C236 98 165 159 117 186C57 219 22 220 29 192Z" fill="url(#orbit)"/>
+  <path d="M124 82Q130 114 160 119Q130 125 124 154Q118 125 88 119Q118 113 124 82Z" fill="url(#star)"/>
+  <circle cx="197" cy="81" r="19" fill="#111b43"/>
+  <circle cx="197" cy="81" r="14" fill="#ff9356"/>
+  <circle cx="193" cy="76" r="6" fill="#ffdf93"/>
+</svg>
+

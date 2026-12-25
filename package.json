@@ -1,0 +1,23 @@
+{
+  "name": "orbit-direct",
+  "version": "0.6.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite",
+    "desktop": "tauri build --no-bundle --debug"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "lucide-react": "^0.545.0",
+    "react": "^19",
+    "react-dom": "^19"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "prettier": "^3.10.3",
+    "vite": "^7"
+  }
+}

@@ -1,0 +1,8 @@
+Antigravity, Claude, Claude Code, Codex and Gemini CLI vectors:
+@lobehub/icons-static-svg 1.107.0 (MIT, see LICENSE-LobeHub.txt)
+https://github.com/lobehub/lobe-icons
+
+OpenCode light and dark marks:
+https://opencode.ai/brand
+
+Product names and logos belong to their respective owners.
