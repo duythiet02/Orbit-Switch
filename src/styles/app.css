@@ -397,6 +397,35 @@ aside button.navItem svg {
   padding: 5px 0 2px;
 }
 
+.layout aside button.coffeeButton {
+  width: 100%;
+  margin-bottom: 8px;
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 16px;
+  font-size: 12px;
+  font-weight: 650;
+  color: #683409;
+  border-color: #df8d364d;
+  background: linear-gradient(115deg, #fff7d8c9, #ffcb7180, #ffdbc8a1);
+  box-shadow:
+    inset 0 1px 1px #ffffffab,
+    0 3px 9px #85461718;
+}
+
+body.dark .layout aside button.coffeeButton {
+  color: #ffe2a5;
+  background: linear-gradient(115deg, #6947288c, #cf82333d, #8b4f394d);
+  box-shadow:
+    inset 0 1px 1px #ffebbd4d,
+    0 3px 9px #0002;
+}
+
+.coffeeButton svg:last-child {
+  width: 12px;
+  opacity: 0.75;
+}
+
 aside .sideGoogle button.sideGoogleMain {
   position: relative;
   width: 100%;

@@ -4,6 +4,8 @@ import { invoke, Channel } from "@tauri-apps/api/core";
 import {
   ChartColumn,
   ChevronRight,
+  Coffee,
+  ExternalLink,
   Moon,
   PanelBottomClose,
   Plug,
@@ -394,6 +396,19 @@ export default function App() {
         </button>
 
         <div className="sideGoogle">
+          <button
+            className="coffeeButton"
+            type="button"
+            disabled={!!modal}
+            title={tr("Mở trang ủng hộ Orbit Switch trên GitHub")}
+            onClick={() =>
+              invoke("open_support_page").catch((e) => setError(String(e)))
+            }
+          >
+            <Coffee aria-hidden="true" />
+            Buy Me a Coffee
+            <ExternalLink aria-hidden="true" />
+          </button>
           <button
             className="sideGoogleMain"
             title={

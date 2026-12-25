@@ -608,6 +608,30 @@ fn diagnostics() -> R<Value> {
     }))
 }
 
+#[tauri::command]
+fn open_support_page() -> R<()> {
+    use windows_sys::core::w;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    // SAFETY: All strings are static, null-terminated UTF-16. The webview cannot supply a URL.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            w!("open"),
+            w!("https://github.com/duythiet02/Orbit-Switch/blob/main/docs/SUPPORT.md"),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err(
+            "Không mở được trình duyệt. Xem mục Sponsor trên GitHub của Orbit Switch.".into(),
+        );
+    }
+    Ok(())
+}
+
 fn main() {
     if let Some(id) = env::args()
         .nth(1)
@@ -646,6 +670,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            open_support_page,
             manage,
             models,
             speed_test,
