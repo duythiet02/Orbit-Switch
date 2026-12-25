@@ -464,7 +464,7 @@ pub fn export_bundle_at(dir: &Path, include_keys: bool) -> R<String> {
     }
     let bundle = json!({
         "format": "orbit-bundle-v1",
-        "version": "0.6.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "includes_keys": include_keys,
         "exported_at": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -599,7 +599,7 @@ fn diagnostics() -> R<Value> {
         }
     }
     Ok(json!({
-        "version": "0.6.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "data_dir": dir,
         "agy_cli_found": cli_path.is_some(),
         "agy_cli_path": cli_path,

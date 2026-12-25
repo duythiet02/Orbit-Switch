@@ -22,6 +22,7 @@ $info.FileName=Join-Path $PSScriptRoot "src-tauri\target\$Build\orbit.exe"
 $info.UseShellExecute=$false
 $info.EnvironmentVariables['USERPROFILE']=$base
 $info.EnvironmentVariables['LOCALAPPDATA']=$base
+$info.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER']=Join-Path $base 'WebView2'
 $info.EnvironmentVariables['ORBIT_NO_WINCRED']='1'
 $info.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']='--force-renderer-accessibility'
 $process=[Diagnostics.Process]::Start($info)
@@ -35,12 +36,20 @@ function Windows {
 function Names {
  @(foreach($w in (Windows)){ if($w.Current.Name){ $w.Current.Name } })
 }
-function Find($pattern,$seconds=25){
+function Find($pattern,$seconds=25,$buttonIndex=0){
  $timer=[Diagnostics.Stopwatch]::StartNew()
  while($timer.Elapsed.TotalSeconds -lt $seconds){
   foreach($w in (Windows)){
    $controls=$w.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
-   foreach($c in $controls){if($c.Current.IsEnabled -and $c.Current.Name -match $pattern){return $c}}
+   $index=0
+   foreach($c in $controls){
+    if(!$c.Current.IsEnabled -or $c.Current.Name -notmatch $pattern){continue}
+    if(!$buttonIndex){return $c}
+    if($c.Current.ControlType -eq [Windows.Automation.ControlType]::Button){
+     $index++
+     if($index -eq $buttonIndex){return $c}
+    }
+   }
   }
   Start-Sleep -Milliseconds 200
  }
@@ -56,8 +65,8 @@ function NoControl($pattern, $seconds=0.8){
   Start-Sleep -Milliseconds 100
  }
 }
-function Click($pattern){
- $el=Find $pattern
+function Click($pattern,$buttonIndex=0){
+ $el=Find $pattern -buttonIndex $buttonIndex
  Write-Host "Click: $pattern"
  $el.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
@@ -72,7 +81,7 @@ try {
  if(!($names | Where-Object {$_ -match '^Orbit .+ AI Switch$'})){throw 'Main window missing'}
  if($names.Count -ne 1){throw ('Expected only the main window, got: ' + ($names -join ' | '))}
  Write-Host "Single window: $($names[0])"
- (Find '^T.i kho.n Google$').Current.Name
+ (Find '^Google accounts$').Current.Name
  (Find '^demo@example\.com$').Current.Name
  (Find '^82%$').Current.Name
  $tabs=@(
@@ -85,20 +94,20 @@ try {
  foreach($entry in $tabs){
   Click ('^' + $entry[0] + '$')
   (Find $entry[1]).Current.Name
-  NoControl '^T.i kho.n Google$'
+  NoControl '^Google accounts$'
   NoControl '^82%$'
  }
  Click '^Antigravity$'
- (Find '^T.i kho.n Google$').Current.Name
+ (Find '^Google accounts$').Current.Name
  (Find '^demo@example\.com$').Current.Name
  (Find '^82%$').Current.Name
- Click '^C.p nh.t$'
+ Click '^Refresh$' 1
  (Find '^82%$').Current.Name
- Click '^L.m m.i$'
+ Click '^Refresh$' 2
  (Find '^82%$').Current.Name
- Click '^Th.m t. Chrome$'
- (Find '^Email Google$').Current.Name
- Click '^H.y$'
+ Click '^Add from Chrome$'
+ (Find '^Google email$').Current.Name
+ Click '^Cancel$'
  $names=@(Names | Where-Object {$_})
  if($names.Count -ne 1){throw 'Account UI escaped into a separate window'}
  if(!$process.CloseMainWindow() -or !$process.WaitForExit(8000)){throw 'App did not exit when closing main window'}

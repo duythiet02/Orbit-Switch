@@ -287,7 +287,7 @@ export default function AccountsPanel({
             </select>
           </label>
           <label>
-            Email Google
+            {tr("Email Google")}
             <input
               type="email"
               value={edit.email}

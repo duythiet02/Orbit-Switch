@@ -9,6 +9,7 @@ $info.FileName=Join-Path $PSScriptRoot "src-tauri\target\$Build\orbit.exe"
 $info.UseShellExecute=$false
 $info.EnvironmentVariables['USERPROFILE']=$base
 $info.EnvironmentVariables['LOCALAPPDATA']=$base
+$info.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER']=Join-Path $base 'WebView2'
 $info.EnvironmentVariables['ORBIT_NO_WINCRED']='1'
 $info.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']='--force-renderer-accessibility'
 $process=[Diagnostics.Process]::Start($info)
@@ -47,41 +48,41 @@ try {
  }
  (FindControl '^Antigravity Desktop$').Current.Name
  (FindControl '^Gemini\b').Current.Name
- (FindControl '^T.i kho.n Google$').Current.Name
+ (FindControl '^Google accounts$').Current.Name
  Click '^Claude Code$'
  (FindControl '^Claude Code CLI$').Current.Name
- (FindControl '^T.i kho.n Claude Code$').Current.Name
- NoControl '^T.i kho.n Google$'
+ (FindControl '^Accounts Claude Code$').Current.Name
+ NoControl '^Google accounts$'
  Click '^Codex$'
  (FindControl '^Codex Desktop$').Current.Name
- (FindControl '^T.i kho.n Codex$').Current.Name
- NoControl '^T.i kho.n Google$'
+ (FindControl '^Accounts Codex$').Current.Name
+ NoControl '^Google accounts$'
  Click '^Gemini CLI$'
  (FindControl '^Gemini CLI$').Current.Name
- NoControl '^T.i kho.n Google$'
+ NoControl '^Google accounts$'
  Click '^Claude$'
  (FindControl '^Claude Desktop$').Current.Name
- NoControl '^T.i kho.n Google$'
+ NoControl '^Google accounts$'
  Click '^OpenCode$'
  (FindControl '^DeepSeek\b').Current.Name
- NoControl '^T.i kho.n Google$'
- Click '^B. ..nh tuy.n$'
- (FindControl '^Combo d. ph.ng nhi.u t.ng$').Current.Name
+ NoControl '^Google accounts$'
+ Click '^Router$'
+ (FindControl '^Fallback chains$').Current.Name
  Click '^MCP & Skills$'
  (FindControl '^MCP Servers$').Current.Name
  Click '^Skills$'
- (FindControl '^T.o skill c. nh.n$').Current.Name
+ (FindControl '^Create personal skill$').Current.Name
  Click '^System Prompts$'
- (FindControl '^L.u Prompt$').Current.Name
- Click '^Token & chi ph.$'
- (FindControl '^T.ng l..t g.i$').Current.Name
- Click '^C.i ..t & Sao l.u$'
- (FindControl '^Xu.t JSON$').Current.Name
+ (FindControl '^Save prompt$').Current.Name
+ Click '^Tokens & costs$'
+ (FindControl '^Total calls$').Current.Name
+ Click '^Settings & backup$'
+ (FindControl '^Export JSON$').Current.Name
  Click '^Antigravity$'
- (FindControl '^T.i kho.n Google$').Current.Name
- Click '^Th.m API$'
- (FindControl '^Ch.n nh. cung c.p API$').Current.Name
- Click '^.óng$'
+ (FindControl '^Google accounts$').Current.Name
+ Click '^Add API$'
+ (FindControl '^Choose an API provider$').Current.Name
+ Click '^Close$'
  'Smoke OK'
 } finally {
  if($process -and !$process.HasExited){[void]$process.CloseMainWindow(); [void]$process.WaitForExit(5000)}

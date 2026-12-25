@@ -436,7 +436,7 @@ export default function App() {
         <div className="sideFooter">
           <ShieldCheck />
           <span>Orbit</span>
-          <span className="sideVersion">v0.6.0</span>
+          <span className="sideVersion">v0.6.1</span>
         </div>
         <div className="sideCredit">
           Developed by <strong className="neonText">Duy Thiết</strong>

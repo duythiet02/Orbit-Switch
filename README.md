@@ -2,19 +2,21 @@
   <img src="mark.png" width="96" height="96" alt="Orbit Switch logo">
   <h1>Orbit Switch</h1>
   <p>Switch accounts, check quotas, and route API requests across six AI coding tools on Windows.</p>
-  <p><a href="https://github.com/duythiet02/Orbit/releases/download/v0.6.0/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
-  <p><a href="https://github.com/duythiet02/Orbit/releases/tag/v0.6.0">v0.6.0 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.1/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.1">v0.6.1 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
 </div>
 
 ![Orbit Switch showing the active Antigravity account, remaining quota, and connection options](docs/images/accounts.png)
 
-*Captured in Orbit Switch v0.6.0 using an isolated test profile. The account and usage figures are sample data.*
+*Captured in Orbit Switch v0.6.1 using an isolated test profile. The account and usage figures are sample data.*
 
 ## Get started
 
-1. [Download Orbit.exe](https://github.com/duythiet02/Orbit/releases/download/v0.6.0/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
+1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.1/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
 2. Select an app in the sidebar. Use **Accounts** to manage sign-ins or **Add API** to configure a provider.
 3. Choose a compatible connection and select **Apply**. For automatic failover, start **Local Router** and add a fallback step.
+
+Orbit opens in English by default. Choose Vietnamese under **Settings & backup** to switch languages. Orbit remembers your choice.
 
 <details>
 <summary>Verify the unsigned Windows executable</summary>
@@ -25,7 +27,7 @@ Run this command in PowerShell from the download folder and compare the result w
 (Get-FileHash .\Orbit.exe -Algorithm SHA256).Hash
 ```
 
-`4074D25AA16248102A1ADDEA50E15FC2F300620D241B5CAD0D4E8A7ECB18437A`
+`0B3256D1D7627A81BEB03A886A2798EC6FAC5C2F730CB9E54D62696FE09B01F2`
 
 </details>
 

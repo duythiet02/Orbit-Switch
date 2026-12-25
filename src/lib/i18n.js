@@ -1,7 +1,7 @@
 import english from "./en.json";
 
 export let language =
-  localStorage.getItem("orbitLanguage") === "en" ? "en" : "vi";
+  localStorage.getItem("orbitLanguage") === "vi" ? "vi" : "en";
 document.documentElement.lang = language;
 
 export function setLanguage(next) {
