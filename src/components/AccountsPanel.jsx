@@ -137,7 +137,10 @@ export default function AccountsPanel({
     });
 
   function loginTarget(target) {
-    run(`${tr("Đang đăng nhập qua")} ${target.profile}…`, async () => {
+    const title = data.cli_found === false
+      ? tr("Đang cài Antigravity CLI và đăng nhập…")
+      : `${tr("Đang đăng nhập qua")} ${target.profile}…`;
+    run(title, async () => {
       const result = await switchAccount(target, data.active);
       if (result.state) publish(result.state);
       if (result.message) say(result.message);
@@ -146,7 +149,10 @@ export default function AccountsPanel({
   }
 
   function quickSwitch(card) {
-    run(`${tr("Đang chuyển sang")} ${card.email}…`, async () => {
+    const title = data.cli_found === false
+      ? tr("Đang cài Antigravity CLI và chuyển phiên…")
+      : `${tr("Đang chuyển sang")} ${card.email}…`;
+    run(title, async () => {
       const res = await call("quick_switch", card.email, "");
       say(res.notice || `${tr("Đã chuyển sang")} ${card.email}.`);
     });

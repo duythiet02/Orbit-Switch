@@ -186,6 +186,8 @@ fn enriched_list(book: &Book, vault: &AgySessionVault) -> Vec<Value> {
         .collect()
 }
 
+mod cli_install;
+
 pub fn cli() -> R<PathBuf> {
     let local = folder("LOCALAPPDATA")?;
     let home = folder("USERPROFILE")?;
@@ -200,7 +202,7 @@ pub fn cli() -> R<PathBuf> {
     ]
     .into_iter()
     .find(|p| p.is_file())
-    .ok_or("Cần cài Antigravity CLI của Google để đăng nhập và đọc hạn mức.".into())
+    .ok_or("Orbit sẽ tự cài Antigravity CLI khi đăng nhập hoặc chuyển phiên (~320 MB).".into())
 }
 
 pub fn chrome() -> R<PathBuf> {
@@ -636,7 +638,13 @@ pub async fn google_accounts(
     let mut book = read_book(&dir)?;
     let email = email.trim().to_ascii_lowercase();
     let mut notice = String::new();
-    let live = match cli() {
+    let executable = if op == "quick_switch" && email_ok(&email) {
+        Ok(cli_install::ensure().await?)
+    } else {
+        cli()
+    };
+    let cli_found = executable.is_ok();
+    let live = match executable {
         Ok(p) => match status(&p).await {
             Ok(active) => Some(active),
             Err(e) => {
@@ -769,6 +777,7 @@ pub async fn google_accounts(
         "list": enriched_list(&book, &vault),
         "active": active,
         "notice": notice,
+        "cli_found": cli_found,
     }))
 }
 
@@ -886,10 +895,13 @@ pub async fn google_login(profile: String, expected: String, confirmed: bool) ->
     let _guard = guard()?;
     check_profile(&profile)?;
     chrome()?;
-    let exe = cli()?;
+    if !confirmed {
+        return Err("Trạng thái đăng nhập đã thay đổi. Hãy tải lại.".into());
+    }
+    let exe = cli_install::ensure().await?;
     let home = folder("USERPROFILE")?;
     let active = status(&exe).await?;
-    if !confirmed || (!expected.is_empty() && active != expected) {
+    if !expected.is_empty() && active != expected {
         return Err("Trạng thái đăng nhập đã thay đổi. Hãy tải lại.".into());
     }
     let dir = data_dir()?;
