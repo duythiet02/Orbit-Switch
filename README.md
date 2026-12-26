@@ -2,6 +2,11 @@
   <img src="mark.png" width="96" height="96" alt="Orbit Switch logo">
   <h1>Orbit Switch</h1>
   <p>Switch accounts, check quotas, and route API requests across six AI coding tools on Windows.</p>
+  <p>
+    <a href="https://github.com/duythiet02/Orbit-Switch/releases"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/downloads.svg" height="32" alt="Orbit.exe downloads"></a>
+    <a href="https://github.com/duythiet02/Orbit-Switch/stargazers"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/stars.svg" height="32" alt="GitHub stars"></a>
+    <a href="https://github.com/duythiet02/Orbit-Switch/forks"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/forks.svg" height="32" alt="GitHub forks"></a>
+  </p>
   <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.1/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
   <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.1">v0.6.1 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
   <p><a href="https://duythiet02.github.io/Orbit-Switch/">Website</a> · <a href="docs/images/tour.gif">Screenshot tour</a></p>

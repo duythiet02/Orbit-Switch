@@ -18,6 +18,12 @@ section{padding:6vh 0;gap:4%}article{width:40%}figure{width:56%;margin:0}h1{font
 .bar,figure img,.pill,details{background:#ffffff91;border:1px solid white;border-radius:24px;box-shadow:0 14px 48px #29398518,inset 0 1px 4px white;backdrop-filter:blur(15px)}figure img{display:block;width:100%;padding:7px;box-shadow:0 26px 65px #29398533}figcaption{text-align:center;padding:18px 0}.pill,button{display:inline-block;padding:9px 18px;font-size:15px}.primary{background:linear-gradient(#347afa,#164bd7);color:white;padding:14px 26px;margin:12px 0;border-radius:30px;box-shadow:0 8px 24px #184ce538,inset 0 1px 3px #fff9}
 .bar{display:flex;width:fit-content;padding:4px;margin:0 auto 18px}button{font-family:inherit;cursor:pointer;border:0;background:none;color:#253969;border-radius:22px;font-weight:600}button:hover,button[aria-pressed=true]{background:white;color:#144fdb;box-shadow:0 3px 10px #183e8020}details{padding:18px 25px;overflow-wrap:anywhere}summary{cursor:pointer;font-weight:600}footer{flex-wrap:wrap;font-size:14px}
 @media(max-width:850px){section{display:block;padding:22px 0}article,figure{width:100%;text-align:center}figure{margin-top:36px}button,.pill{padding:9px 12px;font-size:14px}header{font-size:17px}h1{font-size:clamp(39px,9vw,60px)}}
+.stats{display:flex;align-items:center;flex-wrap:wrap;gap:7px;margin:20px 0}
+.stats a{display:flex;border-radius:20px;box-shadow:0 4px 12px #294f9221}
+.stats a:hover,.stats a:focus-visible{box-shadow:0 5px 15px #294f9240}
+.stats img{max-width:100%;height:auto}
+@media(max-width:850px){.stats{justify-content:center}}
+@media(prefers-reduced-motion:no-preference){.stats a{transition:transform .2s,box-shadow .2s}.stats a:hover{transform:translateY(-2px)}}
 </style>
 <nav><header><img width="42" height="42" src="images/logo.png" alt="">Orbit Switch</header><a class="pill" href="https://github.com/duythiet02/Orbit-Switch">GitHub ↗</a></nav>
 <main>
@@ -28,6 +34,11 @@ section{padding:6vh 0;gap:4%}article{width:40%}figure{width:56%;margin:0}h1{font
 <p>Switch coding accounts, check your Antigravity quota and set a fallback API provider from one Windows app.</p>
 <a class="pill primary" href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.1/Orbit.exe">↓ Download Orbit.exe</a><br>
 <small>v0.6.1 · Windows 10/11 x64 · WebView2 required</small>
+<div class="stats" role="group" aria-label="GitHub statistics">
+    <a href="https://github.com/duythiet02/Orbit-Switch/releases"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/downloads.svg" height="32" alt="Orbit.exe downloads"></a>
+    <a href="https://github.com/duythiet02/Orbit-Switch/stargazers"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/stars.svg" height="32" alt="GitHub stars"></a>
+    <a href="https://github.com/duythiet02/Orbit-Switch/forks"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/forks.svg" height="32" alt="GitHub forks"></a>
+</div>
 <p><small>Works with Antigravity, Codex, Claude Code, Gemini CLI, OpenCode and Claude Desktop. <a href="https://github.com/duythiet02/Orbit-Switch#supported-apps">Compare support ↗</a></small></p>
 </article>
 <figure>
