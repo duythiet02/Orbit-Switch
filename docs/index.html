@@ -23,6 +23,12 @@ section{padding:6vh 0;gap:4%}article{width:40%}figure{width:56%;margin:0}h1{font
 .stats a:hover,.stats a:focus-visible{box-shadow:0 5px 15px #294f9240}
 .stats img{max-width:100%;height:auto}
 @media(max-width:850px){.stats{justify-content:center}}
+@media(max-width:540px){
+  .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .stats a{justify-self:start;max-width:100%;min-width:0}
+  .stats a:first-child{grid-column:1/-1;justify-self:center}
+  .stats a:nth-child(2){justify-self:end}
+}
 @media(prefers-reduced-motion:no-preference){.stats a{transition:transform .2s,box-shadow .2s}.stats a:hover{transform:translateY(-2px)}}
 </style>
 <nav><header><img width="42" height="42" src="images/logo.png" alt="">Orbit Switch</header><a class="pill" href="https://github.com/duythiet02/Orbit-Switch">GitHub ↗</a></nav>
