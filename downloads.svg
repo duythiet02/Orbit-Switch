@@ -1,17 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="193" height="32" role="img" aria-label="Orbit.exe downloads: 7">
-  <title>Orbit.exe downloads: 7</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="202" height="32" role="img" aria-label="Orbit.exe downloads: 31">
+  <title>Orbit.exe downloads: 31</title>
   <defs>
     <linearGradient id="glass" x2="0" y2="1">
       <stop stop-color="#fff" stop-opacity=".27"/><stop offset=".55" stop-color="#fff" stop-opacity="0"/>
     </linearGradient>
   </defs>
-  <rect width="193" height="32" rx="16" fill="#EDF3FF"/>
-  <rect x=".5" y=".5" width="192" height="31" rx="15.5" fill="none" stroke="#CEDCF7"/>
-  <rect x="162" y="3" width="28" height="26" rx="13" fill="#1357CB"/>
-  <rect x="1" y="1" width="191" height="30" rx="15" fill="url(#glass)"/>
+  <rect width="202" height="32" rx="16" fill="#EDF3FF"/>
+  <rect x=".5" y=".5" width="201" height="31" rx="15.5" fill="none" stroke="#CEDCF7"/>
+  <rect x="162" y="3" width="37" height="26" rx="13" fill="#1357CB"/>
+  <rect x="1" y="1" width="200" height="30" rx="15" fill="url(#glass)"/>
   <path transform="translate(10 8)" d="M8 2v8m-3-3 3 3 3-3M2 10v3h12v-3" stroke="#1357CB" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" fill="none"/>
   <g font-family="Arial, sans-serif" font-size="12" font-weight="bold">
     <text x="32" y="20" fill="#20365C">Orbit.exe downloads</text>
-    <text x="176" y="20" text-anchor="middle" fill="white">7</text>
+    <text x="180.5" y="20" text-anchor="middle" fill="white">31</text>
   </g>
 </svg>
