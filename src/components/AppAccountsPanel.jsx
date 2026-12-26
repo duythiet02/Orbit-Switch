@@ -24,6 +24,176 @@ const fmt = (sec) =>
     minute: "2-digit",
   });
 
+function periodLabel(kind, group, minutes) {
+  if (kind === "model" || kind === "balance") return group;
+  if (kind === "monthly") return tr("Hạn mức tháng");
+  if (kind === "spend_limit") return tr("Chi tiêu");
+  if (minutes === 300) return tr("Hạn mức 5 giờ");
+  if (minutes === 10080) return tr("Hạn mức tuần");
+  if (minutes)
+    return minutes % 60 === 0 ? minutes / 60 + "h" : minutes + " min";
+  return tr(kind === "primary" ? "Kỳ chính" : "Kỳ phụ");
+}
+
+function AccountQuota({ app, card, reportError }) {
+  const [result, setResult] = useState(null);
+  const claude = app === "claude" || app === "claude_code";
+  useEffect(() => {
+    let stopped = false,
+      timer;
+    async function refresh() {
+      try {
+        const data =
+          app === "codex"
+            ? await invoke("codex_quota", { id: card.id })
+            : await invoke("provider_quota", { app, id: card.id });
+        if (!stopped) setResult(data);
+      } catch (e) {
+        if (!stopped) setResult({ error: String(e) });
+      }
+      if (!stopped) timer = setTimeout(refresh, claude ? 30000 : 300000);
+    }
+    setResult(null);
+    refresh();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [app, card, claude]);
+  const { windows = [], credits, observed, notes = [], error } = result || {};
+  const balance = credits?.unlimited ? tr("Không giới hạn") : credits?.balance;
+  return (
+    <div className="quotaList">
+      {(!result || error) && (
+        <small role="status">{tr(error || "Đang đọc hạn mức…")}</small>
+      )}
+      {result &&
+        !error &&
+        !windows.length &&
+        balance == null &&
+        !notes.length && <small>{tr("Chưa có hạn mức")}</small>}
+      {observed && (
+        <small>
+          {tr("Claude Code · ghi nhận lúc")} {fmt(observed)}
+        </small>
+      )}
+      {windows.map(
+        (
+          { group, kind, minutes, used, reset, resetIso, remaining, unit },
+          i,
+        ) => {
+          const period = periodLabel(kind, group, minutes);
+          const left = Number.isFinite(used)
+            ? Math.max(0, Math.round((100 - used) * 100) / 100)
+            : null;
+          const time = reset || Date.parse(resetIso) / 1000;
+          const expired = Number.isFinite(time) && time <= Date.now() / 1000;
+          const meta = [
+            kind !== "model" &&
+            kind !== "balance" &&
+            group.toLowerCase() !== "codex"
+              ? group
+              : "",
+            unit,
+            Number.isFinite(time) ? tr("Đặt lại") + " " + fmt(time) : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          return (
+            <div className="quota" key={i}>
+              <div className="quotaTop" style={{ flexWrap: "wrap" }}>
+                <span style={{ maxWidth: "100%", overflowWrap: "anywhere" }}>
+                  {period}
+                </span>
+                <strong>
+                  {expired
+                    ? tr("Đã qua kỳ")
+                    : [left == null ? null : left + "%", remaining]
+                        .filter((x) => x != null)
+                        .join(" · ") +
+                      " " +
+                      tr("còn lại")}
+                </strong>
+              </div>
+              {meta && (
+                <small style={{ overflowWrap: "anywhere" }}>{meta}</small>
+              )}
+              {!expired && left != null && (
+                <progress
+                  aria-label={group + " " + period}
+                  className={left < 20 ? "low" : ""}
+                  max="100"
+                  value={left}
+                />
+              )}
+            </div>
+          );
+        },
+      )}
+      {balance != null && (
+        <small>
+          {tr("Tín dụng còn lại")} · {balance}
+        </small>
+      )}
+      {notes.map(({ provider, message }, i) => (
+        <small key={i} style={{ overflowWrap: "anywhere" }}>
+          {provider} · {tr(message)}
+        </small>
+      ))}
+      {claude && card.profile && (
+        <button
+          type="button"
+          onClick={() =>
+            invoke("open_claude_usage", { app, id: card.id }).catch((e) =>
+              reportError(String(e)),
+            )
+          }
+        >
+          {tr("Xem hạn mức trên Claude")}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function ClaudeSync({ reportError }) {
+  const [enabled, setEnabled] = useState(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    invoke("claude_meter_setting", { enabled: null })
+      .then(setEnabled)
+      .catch((e) => reportError(String(e)));
+  }, [reportError]);
+  async function toggle() {
+    setBusy(true);
+    reportError("");
+    try {
+      setEnabled(await invoke("claude_meter_setting", { enabled: !enabled }));
+    } catch (e) {
+      reportError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="infoBanner">
+      <small style={{ flex: 1 }}>
+        {tr(
+          enabled
+            ? "Mở lại Claude Code và sử dụng để cập nhật hạn mức. Claude Desktop dùng chung theo email trên thẻ."
+            : "Bật để thêm thanh trạng thái Orbit vào settings.json của Claude Code. Không ghi đè thanh có sẵn.",
+        )}
+      </small>
+      <button
+        type="button"
+        disabled={enabled === null || busy}
+        onClick={toggle}
+      >
+        {tr(enabled ? "Tắt đồng bộ" : "Bật đồng bộ")}
+      </button>
+    </div>
+  );
+}
 export default function AppAccountsPanel({ appId, onMessage }) {
   const [data, setData] = useState(null);
   const [busy, setBusy] = useState("");
@@ -101,7 +271,11 @@ export default function AppAccountsPanel({ appId, onMessage }) {
 
   function loginWithChrome(targetProfile, targetLabel) {
     setEdit(null);
-    run(`${tr("Đang đăng nhập qua")} ${targetProfile}…`, async () => {
+    const title =
+      appId === "codex" && data?.cli_found === false
+        ? tr("Đang cài Codex CLI và đăng nhập qua Chrome…")
+        : `${tr("Đang đăng nhập qua")} ${targetProfile}…`;
+    run(title, async () => {
       const res = await invoke("app_account_login", {
         app: appId,
         profile: targetProfile,
@@ -185,7 +359,12 @@ export default function AppAccountsPanel({ appId, onMessage }) {
               ? tr("1 tài khoản")
               : list.length + " " + tr("tài khoản")}
             {data && !data.cli_found && data.supports_snapshot
-              ? " " + tr("· Chưa cài CLI")
+              ? " " +
+                tr(
+                  appId === "codex"
+                    ? "· Tự cài CLI khi đăng nhập (393 MB)"
+                    : "· Chưa cài CLI",
+                )
               : ""}
           </small>
         </div>
@@ -218,6 +397,9 @@ export default function AppAccountsPanel({ appId, onMessage }) {
         </div>
       </div>
 
+      {(appId === "claude_code" || appId === "claude") && (
+        <ClaudeSync reportError={setError} />
+      )}
       {busy && (
         <p role="status" className="googleStatus">
           {busy}
@@ -343,6 +525,13 @@ export default function AppAccountsPanel({ appId, onMessage }) {
                       }
                     />
                     <div className="accountBody">
+                      {(appId === "claude" || card.has_snapshot) && (
+                        <AccountQuota
+                          app={appId}
+                          card={card}
+                          reportError={setError}
+                        />
+                      )}
                       {card.has_snapshot ? (
                         <small className="stamp">
                           <Clock3 size={11} /> {tr("Đã lưu phiên ·")}{" "}

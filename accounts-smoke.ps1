@@ -9,6 +9,16 @@ using System;
 public class Demo {
  public static void Main(string[] args) {
   string a = String.Join(" ", args);
+  if (a.StartsWith("app-server ")) {
+   Console.ReadLine();
+   Console.WriteLine(@"{""id"":1,""result"":{}}");
+   Console.ReadLine();
+   Console.ReadLine();
+   Console.WriteLine(@"{""id"":2,""result"":{""type"":""chatgptAuthTokens""}}");
+   Console.ReadLine();
+   Console.WriteLine(@"{""id"":3,""result"":{""rateLimits"":{""primary"":{""usedPercent"":19,""windowDurationMins"":300,""resetsAt"":1900000000},""secondary"":{""usedPercent"":42,""windowDurationMins"":10080}}}}");
+   return;
+  }
   if (a == "login --status") { Console.WriteLine("Signed in as demo@example.com (Google OAuth)."); return; }
   if (a == "usage --json") { Console.WriteLine("{\"command\":{\"data\":{\"groups\":[{\"name\":\"Gemini\",\"buckets\":[{\"id\":\"5h\",\"name\":\"Gemini 5h\",\"window\":\"5h\",\"remaining_fraction\":0.82,\"reset_time\":\"2026-12-31T10:00:00Z\"}]}]}}}"); return; }
   if (a == "logout") return;
@@ -17,6 +27,11 @@ public class Demo {
 }
 '@
 Add-Type -TypeDefinition $fake -OutputAssembly (Join-Path $base 'agy\bin\agy.exe') -OutputType ConsoleApplication
+$bin=Join-Path $base 'Programs\OpenAI\Codex\bin'
+[void][IO.Directory]::CreateDirectory($bin)
+Copy-Item -LiteralPath (Join-Path $base 'agy\bin\agy.exe') -Destination (Join-Path $bin 'codex.exe')
+[void][IO.Directory]::CreateDirectory((Join-Path $base '.codex'))
+Set-Content -LiteralPath (Join-Path $base '.codex\auth.json') -Encoding ASCII -Value '{"email":"quota@example.com","tokens":{"access_token":"fixture","account_id":"fixture"}}'
 $info=New-Object Diagnostics.ProcessStartInfo
 $info.FileName=Join-Path $PSScriptRoot "src-tauri\target\$Build\orbit.exe"
 $info.UseShellExecute=$false
@@ -25,6 +40,29 @@ $info.EnvironmentVariables['LOCALAPPDATA']=$base
 $info.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER']=Join-Path $base 'WebView2'
 $info.EnvironmentVariables['ORBIT_NO_WINCRED']='1'
 $info.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']='--force-renderer-accessibility'
+foreach($folder in '.claude','.gemini','.local\share\opencode','OrbitDirect'){
+ [void][IO.Directory]::CreateDirectory((Join-Path $base $folder))
+}
+Set-Content -LiteralPath (Join-Path $base '.claude.json') -Encoding ASCII -Value '{"oauthAccount":{"emailAddress":"claude@example.com","organizationUuid":"test"}}'
+Set-Content -LiteralPath (Join-Path $base '.claude\settings.json') -Encoding ASCII -Value '{"language":"en"}'
+Set-Content -LiteralPath (Join-Path $base '.gemini\oauth_creds.json') -Encoding ASCII -Value '{"expiry_date":1000,"access_token":"fixture"}'
+Set-Content -LiteralPath (Join-Path $base '.gemini\google_accounts.json') -Encoding ASCII -Value '{"active":"gemini@example.com"}'
+Set-Content -LiteralPath (Join-Path $base '.local\share\opencode\auth.json') -Encoding ASCII -Value '{"unknown":{"type":"api","key":"fixture"}}'
+Add-Type -AssemblyName System.Security
+$book='{"apps":{"claude":[{"id":"a","label":"claude@example.com","profile":"Default"},{"id":"b","label":"different@example.com","profile":"Default"}]}}'
+$blob=[Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($book),$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)
+[IO.File]::WriteAllBytes((Join-Path $base 'OrbitDirect\sessions.dat'),$blob)
+$info.Arguments='--orbit-claude-quota'
+$info.RedirectStandardInput=$true
+$info.RedirectStandardOutput=$true
+$probe=[Diagnostics.Process]::Start($info)
+$probe.StandardInput.WriteLine('{"session_id":"smoke","rate_limits":{"five_hour":{"used_percentage":23},"seven_day":{"used_percentage":67}}}')
+$probe.StandardInput.Close()
+if(!$probe.WaitForExit(8000) -or $probe.ExitCode -ne 0){throw 'Claude report failed'}
+$probe.StandardOutput.ReadToEnd()
+$info.Arguments=''
+$info.RedirectStandardInput=$false
+$info.RedirectStandardOutput=$false
 $process=[Diagnostics.Process]::Start($info)
 $root=[Windows.Automation.AutomationElement]::RootElement
 $cond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$process.Id)
@@ -94,6 +132,27 @@ try {
  foreach($entry in $tabs){
   Click ('^' + $entry[0] + '$')
   (Find $entry[1]).Current.Name
+  if($entry[0] -in 'Claude Code','Claude'){
+   (Find '77% left').Current.Name
+   (Find '33% left').Current.Name
+   if($entry[0] -eq 'Claude'){
+    (Find 'matching Claude Code email').Current.Name
+   }else{
+    Click '^Enable sync$'
+    (Find '^Disable sync$').Current.Name
+    Click '^Disable sync$'
+    (Find '^Enable sync$').Current.Name
+    $cfg=Get-Content -LiteralPath (Join-Path $base '.claude\settings.json') -Raw|ConvertFrom-Json
+    if($cfg.statusLine -or $cfg.language -ne 'en'){throw 'Claude settings changed'}
+   }
+  }
+  if($entry[0] -eq 'Gemini CLI'){(Find 'Session expired or quota access denied').Current.Name}
+  if($entry[0] -eq 'OpenCode'){(Find 'Quota unavailable for this provider').Current.Name}
+  if($entry[0] -eq 'Codex'){
+   (Find '81% left').Current.Name
+   (Find '58% left').Current.Name
+   (Find 'Resets').Current.Name
+  }
   NoControl '^Google accounts$'
   NoControl '^82%$'
  }

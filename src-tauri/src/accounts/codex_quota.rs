@@ -1,0 +1,255 @@
+use super::*;
+use tokio::io::{AsyncWriteExt, Lines};
+use tokio::process::{ChildStdin, ChildStdout};
+
+const FAILED: &str = "Không đọc được hạn mức Codex. Kiểm tra mạng và thử làm mới.";
+const EXPIRED: &str = "Phiên Codex không hợp lệ hoặc đã hết hạn. Hãy đăng nhập lại.";
+const API: &str = "Khóa API không có hạn mức ChatGPT.";
+const CLI: &str = "Chưa có Codex CLI. Đăng nhập qua Chrome để Orbit tự cài.";
+static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+fn parse_limits(result: &Value) -> Value {
+    let mut groups = BTreeMap::new();
+    let default = &result["rateLimits"];
+    if default.is_object() {
+        groups.insert(default["limitId"].as_str().unwrap_or("codex"), default);
+    }
+    if let Some(all) = result["rateLimitsByLimitId"].as_object() {
+        for (id, group) in all {
+            if group.is_object() {
+                groups.insert(id.as_str(), group);
+            }
+        }
+    }
+    let mut windows = Vec::new();
+    for (id, group) in groups {
+        for key in ["primary", "secondary"] {
+            let row = &group[key];
+            let Some(used) = row["usedPercent"].as_f64().filter(|p| *p >= 0.) else {
+                continue;
+            };
+            windows.push(json!({
+                "group":group["limitName"].as_str().filter(|s| !s.is_empty()).unwrap_or(id),
+                "kind":key, "used":used,
+                "minutes":row["windowDurationMins"].as_u64().filter(|v| *v>0),
+                "reset":row["resetsAt"].as_u64().filter(|v| *v>0 && *v<253402300800)
+            }));
+        }
+    }
+    let credits = &default["credits"];
+    json!({"windows":windows,"credits":if credits["hasCredits"]==true || credits["unlimited"]==true || credits["balance"].is_string() {
+        Some(json!({"unlimited":credits["unlimited"]==true,"balance":credits["balance"].as_str().and_then(|s|s.parse::<f64>().ok()).filter(|v| v.is_finite())}))
+    }else{None}})
+}
+
+fn external_auth(auth: &Value) -> R<Value> {
+    let tokens = &auth["tokens"];
+    let Some(access) = tokens["access_token"].as_str().filter(|s| !s.is_empty()) else {
+        return Err(if codex_plan(auth) == Some("api_key") {
+            API
+        } else {
+            EXPIRED
+        }
+        .into());
+    };
+    let claims = jwt_claims(access).unwrap_or_default();
+    if claims["exp"].as_u64().is_some_and(|t| t <= unix_secs()) {
+        return Err(EXPIRED.into());
+    }
+    let info = &claims["https://api.openai.com/auth"];
+    let account = tokens["account_id"]
+        .as_str()
+        .or_else(|| info["chatgpt_account_id"].as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or(EXPIRED)?;
+    Ok(
+        json!({"type":"chatgptAuthTokens","accessToken":access,"chatgptAccountId":account,"chatgptPlanType":info["chatgpt_plan_type"].as_str()}),
+    )
+}
+
+async fn rpc(
+    input: &mut ChildStdin,
+    lines: &mut Lines<AsyncBufReader<ChildStdout>>,
+    id: u8,
+    method: &str,
+    params: Value,
+) -> R<Value> {
+    let request = json!({"method":method,"id":id,"params":params});
+    input
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .map_err(|_| FAILED)?;
+    while let Some(line) = lines.next_line().await.map_err(|_| FAILED)? {
+        let msg: Value = serde_json::from_str(&line).map_err(|_| FAILED)?;
+        if msg["method"] == "account/chatgptAuthTokens/refresh" {
+            return Err(EXPIRED.into());
+        }
+        if msg.get("method").is_none() && msg["id"] == id {
+            if let Some(error) = msg.get("error") {
+                return Err(if error["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("401") || s.contains("invalid ID token"))
+                {
+                    EXPIRED
+                } else {
+                    FAILED
+                }
+                .into());
+            }
+            return msg.get("result").cloned().ok_or_else(|| FAILED.into());
+        }
+    }
+    Err(FAILED.into())
+}
+
+async fn query(
+    exe: &Path,
+    dir: &Path,
+    auth: Value,
+    #[cfg(test)] endpoint: Option<String>,
+) -> R<Value> {
+    // Never give a background reader the saved refresh token or the live Codex home.
+    let temp = tempfile::tempdir_in(dir).map_err(|_| FAILED)?;
+    let mut cmd = tokio::process::Command::new(exe);
+    #[cfg(test)]
+    if let Some(endpoint) = endpoint {
+        cmd.arg("-c").arg(format!("chatgpt_base_url={endpoint:?}"));
+    }
+    let mut child = cmd
+        .args([
+            "app-server",
+            "-c",
+            "cli_auth_credentials_store=\"ephemeral\"",
+        ])
+        .env("CODEX_HOME", temp.path())
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_API_KEY")
+        .current_dir(temp.path())
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| CLI)?;
+    let mut input = child.stdin.take().ok_or(FAILED)?;
+    let mut lines = AsyncBufReader::new(child.stdout.take().ok_or(FAILED)?).lines();
+    let result=tokio::time::timeout(Duration::from_secs(25),async {
+        rpc(&mut input,&mut lines,1,"initialize",json!({"clientInfo":{"name":"orbit","title":"Orbit Switch","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
+        input.write_all(b"{\"method\":\"initialized\"}\n").await.map_err(|_|FAILED)?;
+        let login=rpc(&mut input,&mut lines,2,"account/login/start",auth).await?;
+        if login["type"]!="chatgptAuthTokens" {return Err(FAILED.into());}
+        let raw=rpc(&mut input,&mut lines,3,"account/rateLimits/read",Value::Null).await?;
+        Ok(parse_limits(&raw))
+    }).await;
+    drop(input);
+    if tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await
+        .is_err()
+    {
+        child.kill().await.map_err(|_| FAILED)?;
+    }
+    result.map_err(|_| FAILED)?
+}
+
+#[tauri::command]
+pub async fn codex_quota(id: String) -> R<Value> {
+    let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
+    let book = read_book(&dir)?;
+    let raw = book
+        .apps
+        .get("codex")
+        .and_then(|items| items.iter().find(|a| a.id == id))
+        .and_then(|a| a.files.get("auth.json"))
+        .and_then(Option::as_deref)
+        .ok_or(EXPIRED)?;
+    read_limits(&dir, &serde_json::from_str(raw).map_err(|_| EXPIRED)?).await
+}
+
+pub(super) async fn read_limits(dir: &Path, saved: &Value) -> R<Value> {
+    let _permit = SLOTS.acquire().await.map_err(|_| FAILED)?;
+    let auth = external_auth(saved)?;
+    let exe = match find_cli("codex") {
+        Some(p) => p,
+        None => {
+            let p = codex_install::path(&dir);
+            if !tokio::task::spawn_blocking(move || codex_install::verified(&p))
+                .await
+                .map_err(|_| CLI)??
+            {
+                return Err(CLI.into());
+            }
+            codex_install::path(&dir)
+        }
+    };
+    query(
+        &exe,
+        &dir,
+        auth,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[test]
+fn windows_and_credits_are_filtered() {
+    let row = json!({"limitId":"codex","primary":{"usedPercent":35,"windowDurationMins":300,"resetsAt":1900000000},"secondary":{"usedPercent":100,"windowDurationMins":10080},"credits":{"hasCredits":true,"balance":"12.4"}});
+    let result = parse_limits(
+        &json!({"rateLimits":row,"rateLimitsByLimitId":{"codex":row,"extra":{"primary":{"usedPercent":0},"secondary":{"usedPercent":-1}}}}),
+    );
+    assert_eq!(result["windows"].as_array().unwrap().len(), 3);
+    assert_eq!(result["windows"][1]["used"], 100.);
+    assert_eq!(result["credits"]["balance"], 12.4);
+    assert_eq!(parse_limits(&json!({}))["windows"], json!([]));
+    assert_eq!(
+        external_auth(&json!({"OPENAI_API_KEY":"test"})).unwrap_err(),
+        API
+    );
+    assert!(external_auth(
+        &json!({"tokens":{"access_token":"test","account_id":"a","refresh_token":"secret"}})
+    )
+    .unwrap()
+    .get("refresh_token")
+    .is_none());
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "Uses installed Codex CLI and a local HTTP fixture"]
+async fn isolated_codex_quota() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/backend-api", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 8192];
+            let n = conn.read(&mut buf).await.unwrap();
+            let usage = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .is_some_and(|l| l.contains("/usage"));
+            let body = if usage {
+                r#"{"plan_type":"plus","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":19,"limit_window_seconds":18000,"reset_after_seconds":100,"reset_at":1900000000},"secondary_window":{"used_percent":42,"limit_window_seconds":604800,"reset_after_seconds":100,"reset_at":1900000000}}}"#
+            } else {
+                "{}"
+            };
+            let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+            conn.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let auth = json!({"type":"chatgptAuthTokens","accessToken":"test.eyJlbWFpbCI6Im5ld0BleGFtcGxlLmNvbSJ9.test","chatgptAccountId":"test","chatgptPlanType":"plus"});
+    let result = query(
+        &find_cli("codex").unwrap(),
+        tmp.path(),
+        auth,
+        Some(endpoint),
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(result["windows"][0]["used"], 19.);
+    assert_eq!(result["windows"][1]["minutes"], 10080);
+}

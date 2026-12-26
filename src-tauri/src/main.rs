@@ -634,6 +634,10 @@ fn open_support_page() -> R<()> {
 }
 
 fn main() {
+    if env::args().nth(1).as_deref() == Some("--orbit-claude-quota") {
+        if accounts::claude_meter::report().is_err() { std::process::exit(1); }
+        return;
+    }
     if let Some(id) = env::args()
         .nth(1)
         .and_then(|arg| arg.strip_prefix("--orbit-plan-report=").map(str::to_owned))
@@ -689,6 +693,10 @@ fn main() {
             google::open_chrome,
             accounts::app_accounts,
             accounts::app_account_login,
+            accounts::codex_quota::codex_quota,
+            accounts::provider_quota::provider_quota,
+            accounts::claude_meter::claude_meter_setting,
+            accounts::claude_meter::open_claude_usage,
             accounts::open_app_chrome,
             tools::library,
             tools::usage,

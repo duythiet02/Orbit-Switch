@@ -2,7 +2,11 @@
 //! Covers Codex, Claude Code, Gemini CLI, OpenCode, and Claude Desktop (Chrome link).
 //! Never exports snapshots, never exposes raw tokens to the UI, never touches Electron DBs.
 use super::*;
+pub mod claude_meter;
+mod codex_install;
 mod codex_login;
+pub mod codex_quota;
+pub mod provider_quota;
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Write},
@@ -288,6 +292,59 @@ fn write_opt(p: &Path, content: &Option<String>) -> R<()> {
     Ok(())
 }
 
+fn open_identity(raw: &str) -> Option<String> {
+    let auth: Value = serde_json::from_str(raw).ok()?;
+    let providers = auth.as_object()?;
+    if providers.is_empty() {
+        return None;
+    }
+    let mut ids = BTreeMap::new();
+    for (name, value) in providers {
+        // Access tokens rotate. Prefer the stable OAuth account ID where available.
+        let key = if value["type"] == "oauth" {
+            value["accountId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| json!({"account":s}))
+        } else {
+            None
+        };
+        ids.insert(name, key.unwrap_or_else(|| value.clone()));
+    }
+    let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&ids).ok()?));
+    Some(format!("OpenCode ({}) · {}", ids.len(), &digest[..16]))
+}
+
+fn account_id(book: &AppAccountBook, app: &str, label: &str) -> String {
+    if app == "open" {
+        if let Some(match_card) = book.apps.get(app).into_iter().flatten().find(|card| {
+            card.files
+                .get("auth.json")
+                .and_then(Option::as_deref)
+                .and_then(open_identity)
+                .as_deref()
+                == Some(label)
+        }) {
+            return match_card.id.clone();
+        }
+    }
+    slug_id(label)
+}
+
+#[test]
+fn opencode_distinct_accounts_and_refresh() {
+    let id = |account: &str, access: &str| {
+        open_identity(
+            &json!({"openai":{"type":"oauth","accountId":account,"access":access}}).to_string(),
+        )
+    };
+    assert_eq!(id("one", "first"), id("one", "new"));
+    assert_ne!(id("one", "first"), id("two", "first"));
+    assert_ne!(
+        open_identity(r#"{"opencode-go":{"key":"one"}}"#),
+        open_identity(r#"{"opencode-go":{"key":"two"}}"#)
+    );
+}
 /// Detect non-secret live account display label and plan without exposing tokens.
 pub fn detect_live(home: &Path, app: &str) -> (bool, String, String) {
     match app {
@@ -365,16 +422,8 @@ pub fn detect_live(home: &Path, app: &str) -> (bool, String, String) {
             let Ok(Some(raw)) = read_opt(&home.join(".local/share/opencode/auth.json")) else {
                 return (false, String::new(), String::new());
             };
-            let count = serde_json::from_str::<Value>(&raw)
-                .ok()
-                .and_then(|v| v.as_object().map(|o| o.len()))
-                .unwrap_or(0);
-            if count > 0 {
-                (
-                    true,
-                    format!("OpenCode ({count} nhà cung cấp)"),
-                    String::new(),
-                )
+            if let Some(label) = open_identity(&raw) {
+                (true, label, String::new())
             } else {
                 (false, String::new(), String::new())
             }
@@ -459,7 +508,7 @@ fn save_book(dir: &Path, book: &AppAccountBook) -> R<()> {
 fn sanitize_response(app: &str, home: &Path, book: &AppAccountBook, notice: &str) -> Value {
     let (has_live, active_label, live_plan) = detect_live(home, app);
     let active_id = if has_live {
-        slug_id(&active_label)
+        account_id(book, app, &active_label)
     } else {
         String::new()
     };
@@ -506,7 +555,7 @@ fn sanitize_response(app: &str, home: &Path, book: &AppAccountBook, notice: &str
     json!({
         "app": app,
         "supports_snapshot": supports_snapshot(app),
-        "cli_found": find_cli(app).is_some(),
+        "cli_found": find_cli(app).is_some() || (app == "codex" && folder("LOCALAPPDATA").is_ok_and(|d| codex_install::path(&d.join("OrbitDirect")).is_file())),
         "has_live": has_live,
         "active_id": active_id,
         "active_label": active_label,
@@ -527,7 +576,7 @@ fn preserve_live(
     if !active {
         return Ok(());
     }
-    let id = slug_id(&label);
+    let id = account_id(book, app, &label);
     if target == Some(id.as_str()) {
         return Ok(());
     }
@@ -730,6 +779,12 @@ pub fn find_cli(app: &str) -> Option<PathBuf> {
             .as_ref()
             .map(|d| d.join("Programs/OpenAI/Codex/bin/codex.exe"))
             .filter(|p| p.is_file())
+            .or_else(|| {
+                local
+                    .as_ref()
+                    .map(|d| d.join("OpenAI/Codex/bin/codex.exe"))
+                    .filter(|p| p.is_file())
+            })
             .or_else(|| find_in_path(&["codex.exe", "codex.cmd"]))
             .or_else(|| {
                 roaming
@@ -975,11 +1030,16 @@ pub async fn app_account_login(app: String, profile: String, label: String) -> R
     let home = folder("USERPROFILE")?;
     let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
 
-    // Claude Desktop or missing official CLI -> open Chrome directly on the chosen profile
-    let Some(exe) = find_cli(&app) else {
-        if app == "codex" {
-            return Err("Hãy cài Codex CLI để đăng nhập qua Chrome.".into());
-        }
+    // Other providers keep their existing browser fallback.
+    let cli = find_cli(&app);
+    if app == "codex" {
+        let exe = match cli {
+            Some(path) => path,
+            None => codex_install::install(&dir).await?,
+        };
+        return codex_login::login(&exe, &home, &dir, &profile, &label).await;
+    }
+    let Some(exe) = cli else {
         google::browse(&profile, login_web_url(&app))?;
         let mut book = read_book(&dir)?;
         let display = if label.trim().is_empty() {
@@ -1008,9 +1068,6 @@ pub async fn app_account_login(app: String, profile: String, label: String) -> R
         return Ok(sanitize_response(&app, &home, &book, msg));
     };
 
-    if app == "codex" {
-        return codex_login::login(&exe, &home, &dir, &profile, &label).await;
-    }
     if app == "claude" {
         google::browse(&profile, login_web_url(&app))?;
         let book = read_book(&dir)?;
@@ -1023,18 +1080,17 @@ pub async fn app_account_login(app: String, profile: String, label: String) -> R
     }
 
     // Confirm the session store is readable before launching authentication.
-    read_book(&dir)?;
+    let before_login = read_book(&dir)?;
     let (had_live, live_label, _) = detect_live(&home, &app);
     let prev_snapshot = if had_live {
-        app_accounts_at(
-            &home,
-            &dir,
-            &app,
-            "capture",
-            &slug_id(&live_label),
-            &live_label,
-            "",
-        )?;
+        let key = account_id(&before_login, &app, &live_label);
+        let display = before_login
+            .apps
+            .get(&app)
+            .and_then(|items| items.iter().find(|c| c.id == key))
+            .map(|c| c.label.as_str())
+            .unwrap_or(&live_label);
+        app_accounts_at(&home, &dir, &app, "capture", &key, display, "")?;
         Some(capture_files(&home, &app)?)
     } else {
         None
@@ -1081,6 +1137,11 @@ pub async fn app_account_login(app: String, profile: String, label: String) -> R
         return Err(error);
     }
 
+    let destination = if app == "open" {
+        Some(account_id(&before_login, &app, &detected_label))
+    } else {
+        None
+    };
     let final_label =
         if label.trim().is_empty() || (label.contains('@') && detected_label.contains('@')) {
             detected_label
@@ -1092,7 +1153,7 @@ pub async fn app_account_login(app: String, profile: String, label: String) -> R
         &dir,
         &app,
         "capture",
-        &slug_id(&final_label),
+        &destination.unwrap_or_else(|| slug_id(&final_label)),
         &final_label,
         &profile,
     )
