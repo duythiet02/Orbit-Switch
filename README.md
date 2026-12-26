@@ -4,6 +4,7 @@
   <p>Switch accounts, check quotas, and route API requests across six AI coding tools on Windows.</p>
   <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.1/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
   <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.1">v0.6.1 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
+  <p><a href="https://duythiet02.github.io/Orbit-Switch/">Website</a> · <a href="docs/images/tour.gif">Screenshot tour</a></p>
 </div>
 
 ![Orbit Switch showing the active Antigravity account, remaining quota, and connection options](docs/images/accounts.png)
