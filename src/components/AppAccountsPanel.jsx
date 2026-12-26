@@ -60,6 +60,26 @@ function AccountQuota({ app, card, reportError }) {
       clearTimeout(timer);
     };
   }, [app, card, claude]);
+  return (
+    <div className="quotaList">
+      <QuotaDisplay result={result} />
+      {claude && card.profile && (
+        <button
+          type="button"
+          onClick={() =>
+            invoke("open_claude_usage", { app, id: card.id }).catch((e) =>
+              reportError(String(e)),
+            )
+          }
+        >
+          {tr("Xem hạn mức trên Claude")}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function QuotaDisplay({ result, desktop = false }) {
   const { windows = [], credits, observed, notes = [], error } = result || {};
   const balance = credits?.unlimited ? tr("Không giới hạn") : credits?.balance;
   return (
@@ -74,7 +94,12 @@ function AccountQuota({ app, card, reportError }) {
         !notes.length && <small>{tr("Chưa có hạn mức")}</small>}
       {observed && (
         <small>
-          {tr("Claude Code · ghi nhận lúc")} {fmt(observed)}
+          {tr(
+            desktop
+              ? "Claude Desktop · ghi nhận lúc"
+              : "Claude Code · ghi nhận lúc",
+          )}{" "}
+          {fmt(observed)}
         </small>
       )}
       {windows.map(
@@ -140,22 +165,52 @@ function AccountQuota({ app, card, reportError }) {
           {provider} · {tr(message)}
         </small>
       ))}
-      {claude && card.profile && (
-        <button
-          type="button"
-          onClick={() =>
-            invoke("open_claude_usage", { app, id: card.id }).catch((e) =>
-              reportError(String(e)),
-            )
-          }
-        >
-          {tr("Xem hạn mức trên Claude")}
-        </button>
-      )}
     </div>
   );
 }
 
+function DesktopUsage({ refreshKey }) {
+  const [usage, setUsage] = useState(null);
+  useEffect(() => {
+    let stopped = false,
+      timer;
+    async function refresh() {
+      try {
+        const data = await invoke("claude_desktop_usage");
+        if (!stopped) setUsage(data);
+      } catch (e) {
+        if (!stopped) setUsage({ cards: [], note: String(e) });
+      }
+      if (!stopped) timer = setTimeout(refresh, 30000);
+    }
+    refresh();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [refreshKey]);
+  return (
+    <>
+      {usage?.cards.length > 0 && (
+        <div className="accountgrid">
+          {usage.cards.map((card) => (
+            <section key={card.organization} className="account">
+              <b>
+                Claude Desktop · {tr("Tổ chức")} {card.organization}
+              </b>
+              <QuotaDisplay result={card} desktop />
+            </section>
+          ))}
+        </div>
+      )}
+      {(!usage || usage.note) && (
+        <p role="status" className="googleNote">
+          {tr(usage?.note || "Đang đọc hạn mức…")}
+        </p>
+      )}
+    </>
+  );
+}
 function ClaudeSync({ reportError }) {
   const [enabled, setEnabled] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -397,9 +452,16 @@ export default function AppAccountsPanel({ appId, onMessage }) {
         </div>
       </div>
 
-      {(appId === "claude_code" || appId === "claude") && (
-        <ClaudeSync reportError={setError} />
+      {appId === "claude" && (
+        <>
+          <DesktopUsage refreshKey={data} />
+          <details>
+            <summary>{tr("Đồng bộ Claude Code (tùy chọn)")}</summary>
+            <ClaudeSync reportError={setError} />
+          </details>
+        </>
       )}
+      {appId === "claude_code" && <ClaudeSync reportError={setError} />}
       {busy && (
         <p role="status" className="googleStatus">
           {busy}
@@ -581,7 +643,13 @@ export default function AppAccountsPanel({ appId, onMessage }) {
               })}
             </div>
           ) : (
-            <p className="googleEmpty">{tr("Chưa có tài khoản.")}</p>
+            <p className="googleEmpty">
+              {tr(
+                appId === "claude"
+                  ? "Chưa liên kết Chrome"
+                  : "Chưa có tài khoản.",
+              )}
+            </p>
           )}
         </>
       )}

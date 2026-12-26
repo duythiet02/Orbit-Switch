@@ -37,6 +37,12 @@ $info.FileName=Join-Path $PSScriptRoot "src-tauri\target\$Build\orbit.exe"
 $info.UseShellExecute=$false
 $info.EnvironmentVariables['USERPROFILE']=$base
 $info.EnvironmentVariables['LOCALAPPDATA']=$base
+$info.EnvironmentVariables['APPDATA']=Join-Path $base 'Roaming'
+$desktopDir=Join-Path $base 'Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude'
+[void][IO.Directory]::CreateDirectory($desktopDir)
+$history=Join-Path $desktopDir 'plan-usage-history.json'
+$now=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+Set-Content -LiteralPath $history -Encoding ASCII -Value ('{"version":2,"samples":[{"t":'+$now+',"org":"sample","u":{}}]}')
 $info.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER']=Join-Path $base 'WebView2'
 $info.EnvironmentVariables['ORBIT_NO_WINCRED']='1'
 $info.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']='--force-renderer-accessibility'
@@ -122,6 +128,14 @@ try {
  (Find '^Google accounts$').Current.Name
  (Find '^demo@example\.com$').Current.Name
  (Find '^82%$').Current.Name
+ # Desktop usage must work before any Claude Code account is captured.
+ Click '^Claude$'
+ (Find 'has not recorded usage percentages').Current.Name
+ Set-Content -LiteralPath $history -Encoding ASCII -Value ('{"version":2,"samples":[{"t":'+$now+',"org":"sample","u":{"fh":14,"sd":38}}]}')
+ Click '^Refresh$' 1
+ (Find '86% left').Current.Name
+ (Find '62% left').Current.Name
+ NoControl '^77% left$'
  $tabs=@(
   @('Claude Code','^Claude Code CLI$'),
   @('Codex','^Codex Desktop$'),

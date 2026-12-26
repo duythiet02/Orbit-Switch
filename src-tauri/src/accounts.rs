@@ -2,6 +2,7 @@
 //! Covers Codex, Claude Code, Gemini CLI, OpenCode, and Claude Desktop (Chrome link).
 //! Never exports snapshots, never exposes raw tokens to the UI, never touches Electron DBs.
 use super::*;
+pub mod claude_desktop;
 pub mod claude_meter;
 mod codex_install;
 mod codex_login;

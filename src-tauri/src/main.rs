@@ -695,6 +695,7 @@ fn main() {
             accounts::app_account_login,
             accounts::codex_quota::codex_quota,
             accounts::provider_quota::provider_quota,
+            accounts::claude_desktop::claude_desktop_usage,
             accounts::claude_meter::claude_meter_setting,
             accounts::claude_meter::open_claude_usage,
             accounts::open_app_chrome,

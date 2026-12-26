@@ -1,4 +1,11 @@
 {
+  "Mở Claude Desktop và đăng nhập để ứng dụng ghi hạn mức.": "Open Claude Desktop and sign in to start recording limits.",
+  "Dữ liệu Claude Desktop đã quá một giờ. Mở ứng dụng để cập nhật.": "Claude Desktop readings older than one hour are hidden. Open Claude Desktop to refresh.",
+  "Claude Desktop chưa ghi phần trăm hạn mức. Mở Settings → Usage trong Claude Desktop rồi thử lại.": "Claude Desktop has not recorded usage percentages. Open Settings → Usage in Claude Desktop and try again.",
+  "Không đọc được lịch sử hạn mức Claude Desktop. Hãy thử làm mới.": "Could not read Claude Desktop usage history. Try refreshing.",
+  "Đồng bộ Claude Code (tùy chọn)": "Claude Code sync (optional)",
+  "Tổ chức": "Organization",
+  "Claude Desktop · ghi nhận lúc": "Claude Desktop · last seen",
   "Bật đồng bộ": "Enable sync",
   "Tắt đồng bộ": "Disable sync",
   "Bật để thêm thanh trạng thái Orbit vào settings.json của Claude Code. Không ghi đè thanh có sẵn.": "Enable to add the Orbit status line to Claude Code settings.json. Existing status lines are preserved.",
