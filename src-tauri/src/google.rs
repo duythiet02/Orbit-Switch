@@ -625,8 +625,45 @@ async fn restart_agy_server_best_effort(exe: &Path) {
     }
 }
 
+fn switch_target<'a>(vault: &'a AgySessionVault, email: &str) -> R<&'a AgySnapshot> {
+    if !email_ok(email) {
+        return Err("Email không hợp lệ.".into());
+    }
+    let target_snap = vault
+        .entries
+        .get(email)
+        .filter(|snap| snapshot_has_data(snap))
+        .ok_or(
+            "Tài khoản này chưa lưu phiên. Hãy bấm Chuyển để đăng nhập tự động qua Chrome lần đầu."
+                .to_string(),
+        )?;
+    Ok(target_snap)
+}
+
 #[tauri::command]
 pub async fn google_accounts(
+    window: tauri::Window,
+    op: String,
+    email: String,
+    profile: String,
+    subscription: Option<String>,
+) -> R<Value> {
+    let switching = op == "quick_switch";
+    if switching {
+        switch_target(
+            &read_agy_vault(&data_dir()?)?,
+            &email.trim().to_ascii_lowercase(),
+        )?;
+    }
+    let action = accounts_action(op, email, profile, subscription);
+    if switching {
+        desktop::change(window, "agy", action).await
+    } else {
+        action.await
+    }
+}
+
+async fn accounts_action(
     op: String,
     email: String,
     profile: String,
@@ -639,7 +676,7 @@ pub async fn google_accounts(
     let email = email.trim().to_ascii_lowercase();
     let mut notice = String::new();
     let executable = if op == "quick_switch" && email_ok(&email) {
-        Ok(cli_install::ensure().await?)
+        Ok(cli_install::ensure(None).await?)
     } else {
         cli()
     };
@@ -703,15 +740,7 @@ pub async fn google_accounts(
             }
             let exe = cli()?;
             let mut vault = read_agy_vault(&dir)?;
-            let target_snap = vault
-                .entries
-                .get(&email)
-                .cloned()
-                .filter(snapshot_has_data)
-                .ok_or(
-                    "Tài khoản này chưa lưu phiên. Hãy bấm Chuyển để đăng nhập tự động qua Chrome lần đầu."
-                        .to_string(),
-                )?;
+            let target_snap = switch_target(&vault, &email)?.clone();
             // Save the outgoing account before changing the credential slot.
             let prev_snap = capture_live_snapshot(&home);
             if !active.is_empty() {
@@ -844,7 +873,21 @@ pub fn terminal(profile: &str) {
     let _ = child.wait();
 }
 
-async fn run_agy_auto_callback(exe: &Path, home: &Path, profile: &str) -> R<()> {
+type LoginChannel = tauri::ipc::Channel<Value>;
+
+fn report(channel: Option<&LoginChannel>, stage: &str, percent: Option<u64>) {
+    if let Some(channel) = channel {
+        // Closing the view must not interrupt session restoration.
+        let _ = channel.send(json!({"stage": stage, "percent": percent}));
+    }
+}
+
+async fn run_agy_auto_callback(
+    exe: &Path,
+    home: &Path,
+    profile: &str,
+    progress: Option<&LoginChannel>,
+) -> R<()> {
     let mut child = tokio::process::Command::from(login_command(exe))
         .current_dir(home)
         .creation_flags(0x08000000)
@@ -852,53 +895,70 @@ async fn run_agy_auto_callback(exe: &Path, home: &Path, profile: &str) -> R<()> 
         .spawn()
         .map_err(|_| "Không khởi chạy được agy login.")?;
 
-    let opened = Arc::new(AtomicBool::new(false));
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    fn spawn_pump<S: tokio::io::AsyncRead + Unpin + Send + 'static>(
-        stream: S,
-        opened: Arc<AtomicBool>,
-        prof: String,
-    ) {
-        tokio::spawn(async move {
-            let mut lines = AsyncBufReader::new(stream).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+    let failed = "Quá trình đăng nhập gặp lỗi.";
+    let mut stdout = AsyncBufReader::new(child.stdout.take().ok_or(failed)?).lines();
+    let mut stderr = AsyncBufReader::new(child.stderr.take().ok_or(failed)?).lines();
+    let mut out_done = false;
+    let mut err_done = false;
+    let mut opened = false;
+    let deadline = tokio::time::sleep(Duration::from_secs(180));
+    tokio::pin!(deadline);
+    loop {
+        let line = tokio::select! {
+            result = child.wait() => {
+                return if result.is_ok_and(|exit| exit.success()) { Ok(()) } else { Err(failed.into()) };
+            }
+            _ = &mut deadline => {
+                let _ = child.kill().await;
+                return Err("Hết thời gian chờ xác nhận trên Chrome (180s).".into());
+            }
+            line = stdout.next_line(), if !out_done => {
+                out_done = !matches!(line, Ok(Some(_)));
+                line
+            }
+            line = stderr.next_line(), if !err_done => {
+                err_done = !matches!(line, Ok(Some(_)));
+                line
+            }
+        };
+        if !opened {
+            if let Ok(Some(line)) = line {
                 if let Some(url) = google_url(&line) {
-                    if !opened.swap(true, Ordering::SeqCst) {
-                        let _ = browse(&prof, &url);
+                    report(progress, "opening", None);
+                    if let Err(error) = browse(profile, &url) {
+                        let _ = child.kill().await;
+                        return Err(error);
                     }
+                    opened = true;
+                    report(progress, "confirm", None);
                 }
             }
-        });
-    }
-
-    if let Some(out) = stdout {
-        spawn_pump(out, opened.clone(), profile.to_owned());
-    }
-    if let Some(err) = stderr {
-        spawn_pump(err, opened.clone(), profile.to_owned());
-    }
-
-    match tokio::time::timeout(Duration::from_secs(180), child.wait()).await {
-        Ok(Ok(exit)) if exit.success() => Ok(()),
-        Ok(_) => Err("Quá trình đăng nhập gặp lỗi.".into()),
-        Err(_) => {
-            let _ = child.kill().await;
-            Err("Hết thời gian chờ xác nhận trên Chrome (180s).".into())
         }
     }
 }
 
 #[tauri::command]
-pub async fn google_login(profile: String, expected: String, confirmed: bool) -> R<String> {
-    let _guard = guard()?;
+pub async fn google_login(
+    window: tauri::Window,
+    profile: String,
+    expected: String,
+    confirmed: bool,
+    progress: LoginChannel,
+) -> R<String> {
     check_profile(&profile)?;
     chrome()?;
     if !confirmed {
         return Err("Trạng thái đăng nhập đã thay đổi. Hãy tải lại.".into());
     }
-    let exe = cli_install::ensure().await?;
+    desktop::change(window, "agy", login(profile, expected, progress)).await
+}
+
+async fn login(profile: String, expected: String, progress: LoginChannel) -> R<String> {
+    let _guard = guard()?;
+    check_profile(&profile)?;
+    let progress = Some(&progress);
+    let exe = cli_install::ensure(progress).await?;
+    report(progress, "checking", None);
     let home = folder("USERPROFILE")?;
     let active = status(&exe).await?;
     if !expected.is_empty() && active != expected {
@@ -921,7 +981,9 @@ pub async fn google_login(profile: String, expected: String, confirmed: bool) ->
         clear_local_slot(&home);
     }
 
-    let login_res = run_agy_auto_callback(&exe, &home, &profile).await;
+    report(progress, "link", None);
+    let login_res = run_agy_auto_callback(&exe, &home, &profile, progress).await;
+    report(progress, "checking", None);
     restart_agy_server_best_effort(&exe).await;
     let account = status(&exe).await.unwrap_or_default();
 

@@ -24,7 +24,9 @@ export function useUpdates() {
   }, []);
 
   useEffect(() => {
-    check();
+    invoke("finish_update").then(() => check()).catch((error) => {
+      setState({ error: String(error) });
+    });
     const timer = setInterval(check, checkInterval);
     return () => clearInterval(timer);
   }, [check]);
@@ -50,7 +52,7 @@ export function UpdateNotice({ updates }) {
   let message;
   if (state.installed)
     message =
-      tr("Đã cập nhật. Mở lại Orbit để dùng phiên bản mới.") +
+      tr("Đang khởi động lại Orbit…") +
       " " +
       state.installed;
   else if (state.error) message = tr(state.error);

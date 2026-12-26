@@ -2,6 +2,7 @@
 mod accounts;
 mod config;
 mod counters;
+mod desktop;
 mod google;
 mod router;
 mod store;
@@ -633,6 +634,17 @@ fn open_support_page() -> R<()> {
     Ok(())
 }
 
+fn request_exit(app: &tauri::AppHandle) {
+    let Ok(_guard) = updates::APP_CHANGE.try_lock() else {
+        desktop::notify_busy();
+        return;
+    };
+    if let Some(router) = app.try_state::<router::RouterManager>() {
+        router.stop_sync();
+    }
+    app.exit(0);
+}
+
 fn main() {
     if env::args().nth(1).as_deref() == Some("--orbit-claude-quota") {
         if accounts::claude_meter::report().is_err() { std::process::exit(1); }
@@ -663,21 +675,20 @@ fn main() {
         }
         return;
     }
+    updates::wait_for_previous();
     tauri::Builder::default()
         .manage(router::RouterManager::new())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
-                    if let Some(rm) = window.app_handle().try_state::<router::RouterManager>() {
-                        rm.stop_sync();
-                    }
-                    window.app_handle().exit(0);
+                    request_exit(window.app_handle());
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             open_support_page,
+            updates::finish_update,
             updates::check_update,
             updates::install_update,
             manage,

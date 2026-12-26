@@ -1,20 +1,26 @@
 import { tr } from "./i18n.js";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 // Only Google's official CLI performs logout/login. Re-read the live status after
 // every attempt so cached state can never claim a session that no longer exists.
-export async function switchAccount(target, previousActive) {
+export async function switchAccount(target, previousActive, onProgress) {
   let actual = "";
   let error = "";
+  const progress = new Channel();
   try {
+    progress.onmessage = onProgress;
     actual = await invoke("google_login", {
       profile: target.profile,
       expected: previousActive,
       confirmed: true,
+      progress,
     });
   } catch (e) {
     error = String(e);
+  } finally {
+    progress.onmessage = () => {};
   }
+  onProgress({ stage: "refresh" });
   let state = null;
   try {
     state = await invoke("google_accounts", {

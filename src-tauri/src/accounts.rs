@@ -608,6 +608,29 @@ fn preserve_live(
     save_book(dir, book)
 }
 
+fn switch_target<'a>(book: &'a AppAccountBook, app: &str, id: &str) -> R<&'a AppAccount> {
+    if !supports_snapshot(app) {
+        return Err(
+            "Ứng dụng Desktop này quản lý phiên bên trong. Hãy dùng nút Mở Chrome.".into(),
+        );
+    }
+    let key = slug_id(id);
+    let target = book
+        .apps
+        .get(app)
+        .and_then(|items| items.iter().find(|a| a.id == key))
+        .ok_or("Không tìm thấy thẻ tài khoản.")?;
+    let has_snap =
+        target.files.values().any(Option::is_some) || target.claude_oauth_account.is_some();
+    if !has_snap {
+        return Err(
+            "Tài khoản này chưa lưu phiên. Hãy bấm Chuyển để đăng nhập tự động qua Chrome lần đầu."
+                .into(),
+        );
+    }
+    Ok(target)
+}
+
 pub fn app_accounts_at(
     home: &Path,
     dir: &Path,
@@ -719,26 +742,7 @@ pub fn app_accounts_at(
             notice = "Đã lưu phiên mã hóa Windows DPAPI. Lần sau chỉ cần bấm Chuyển.".into();
         }
         "switch" => {
-            if !supports_snapshot(app) {
-                return Err(
-                    "Ứng dụng Desktop này quản lý phiên bên trong. Hãy dùng nút Mở Chrome.".into(),
-                );
-            }
-            let key = slug_id(id);
-            let target = book
-                .apps
-                .get(app)
-                .and_then(|items| items.iter().find(|a| a.id == key))
-                .cloned()
-                .ok_or("Không tìm thấy thẻ tài khoản.")?;
-            let has_snap =
-                target.files.values().any(Option::is_some) || target.claude_oauth_account.is_some();
-            if !has_snap {
-                return Err(
-                    "Tài khoản này chưa lưu phiên. Hãy bấm Chuyển để đăng nhập tự động qua Chrome lần đầu."
-                        .into(),
-                );
-            }
+            let target = switch_target(&book, app, id)?.clone();
             preserve_live(home, dir, app, &mut book, Some(&target.id))?;
             restore_files(home, app, &target.files, &target.claude_oauth_account)?;
             notice = format!(
@@ -967,7 +971,8 @@ async fn run_auto_callback_cli(exe: &Path, home: &Path, app: &str, profile: &str
 }
 
 #[tauri::command]
-pub fn app_accounts(
+pub async fn app_accounts(
+    window: tauri::Window,
     app: String,
     op: String,
     id: String,
@@ -979,7 +984,13 @@ pub fn app_accounts(
     if !profile.is_empty() && matches!(op.as_str(), "save_card" | "capture") {
         google::check_profile(&profile)?;
     }
-    app_accounts_at(&home, &dir, &app, &op, &id, &label, &profile)
+    let action = async { app_accounts_at(&home, &dir, &app, &op, &id, &label, &profile) };
+    if op == "switch" {
+        switch_target(&read_book(&dir)?, &app, &id)?;
+        desktop::change(window, &app, action).await
+    } else {
+        action.await
+    }
 }
 
 #[tauri::command]
@@ -1018,11 +1029,19 @@ fn fresh_login(app: &str, files: &SessionFiles, previous: Option<&SessionFiles>)
 }
 
 #[tauri::command]
-pub async fn app_account_login(app: String, profile: String, label: String) -> R<Value> {
-    static SIGN_IN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = SIGN_IN
-        .try_lock()
-        .map_err(|_| "Một phiên đăng nhập đang chờ xác nhận.")?;
+pub async fn app_account_login(
+    window: tauri::Window,
+    app: String,
+    profile: String,
+    label: String,
+) -> R<Value> {
+    google::check_profile(&profile)?;
+    google::chrome()?;
+    let provider = app.clone();
+    desktop::change(window, &provider, login_account(app, profile, label)).await
+}
+
+async fn login_account(app: String, profile: String, label: String) -> R<Value> {
     if !supports_snapshot(&app) && app != "claude" {
         return Err("Ứng dụng không hợp lệ.".into());
     }

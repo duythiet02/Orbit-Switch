@@ -2486,3 +2486,28 @@ article.modal {
   line-height: 15px;
   letter-spacing: 0;
 }
+
+.loginProgress {
+  position: fixed;
+  z-index: 1000;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: min(390px, calc(100vw - 40px));
+  padding: 15px 19px;
+  border: 1px solid #ffffffbd;
+  border-radius: 21px;
+  background: rgba(241, 248, 255, 0.94);
+  backdrop-filter: blur(20px) saturate(155%);
+  box-shadow: 0 8px 30px #10356830, inset 0 1px white;
+  color: #143665;
+  font-size: 13px;
+  pointer-events: none;
+}
+.loginProgress > div { flex: 1; min-width: 0; }
+.loginProgress small { display: block; margin-top: 3px; color: #456185; }
+.loginProgress progress { display: block; width: 100%; height: 6px; margin-top: 8px; accent-color: #176cec; }
+.loginProgress svg, .loginProgress b { color: #075ccc; }

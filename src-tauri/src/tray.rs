@@ -18,6 +18,7 @@ pub fn refresh_tray(app: AppHandle, lang: Option<String>) -> R<()> {
 
 fn build(app: AppHandle, channel: Option<Channel<String>>, lang: Option<&str>) -> R<()> {
     let english = lang == Some("en");
+    desktop::ENGLISH.store(english, std::sync::atomic::Ordering::Relaxed);
     let err = |_: tauri::Error| "Không tạo được menu khay hệ thống".to_string();
     let menu = Menu::new(&app).map_err(err)?;
     let add = |id: &str, label: &str| -> R<()> {
@@ -110,10 +111,7 @@ fn build(app: AppHandle, channel: Option<Channel<String>>, lang: Option<&str>) -
         .on_menu_event(move |a, e| {
             if let Some(id) = e.id().as_ref().strip_prefix("orbit:") {
                 if id == "exit" {
-                    if let Some(rm) = a.try_state::<router::RouterManager>() {
-                        rm.stop_sync();
-                    }
-                    a.exit(0);
+                    request_exit(a);
                     return;
                 }
                 if let Some(w) = a.get_webview_window("main") {

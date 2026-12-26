@@ -1,4 +1,4 @@
-param([string]$Build='release')
+param([string]$Build='release',[switch]$Lifecycle)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $base=Join-Path $env:TEMP ('opencode\orbit-accounts-'+[guid]::NewGuid())
@@ -56,6 +56,14 @@ Set-Content -LiteralPath (Join-Path $base '.gemini\google_accounts.json') -Encod
 Set-Content -LiteralPath (Join-Path $base '.local\share\opencode\auth.json') -Encoding ASCII -Value '{"unknown":{"type":"api","key":"fixture"}}'
 Add-Type -AssemblyName System.Security
 $book='{"apps":{"claude":[{"id":"a","label":"claude@example.com","profile":"Default"},{"id":"b","label":"different@example.com","profile":"Default"}]}}'
+if($Lifecycle){
+ if(Get-Process -Name OpenCode,'OpenCode Desktop' -ErrorAction SilentlyContinue){throw 'Close OpenCode before running the isolated lifecycle test.'}
+ $sample=$book|ConvertFrom-Json
+ $sample.apps | Add-Member -MemberType NoteProperty -Name open -Value @(@{
+   id='saved';label='saved';files=@{'auth.json'='{"fixture-switch":{"type":"api","key":"test"}}'}
+ })
+ $book=$sample|ConvertTo-Json -Depth 10 -Compress
+}
 $blob=[Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($book),$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)
 [IO.File]::WriteAllBytes((Join-Path $base 'OrbitDirect\sessions.dat'),$blob)
 $info.Arguments='--orbit-claude-quota'
@@ -69,6 +77,31 @@ $probe.StandardOutput.ReadToEnd()
 $info.Arguments=''
 $info.RedirectStandardInput=$false
 $info.RedirectStandardOutput=$false
+if($Lifecycle){
+ $dummy=Join-Path $base 'OpenCode.exe'
+ $refuse=Join-Path $base 'refuse-close'
+ Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -OutputAssembly $dummy -OutputType WindowsApplication -TypeDefinition @"
+using System.Windows.Forms;
+public class SampleDesktop {
+ public static void Main(){
+   Form f=new Form();
+   f.Text="Orbit isolated switch test";
+   f.Shown += delegate { f.Show(); f.WindowState=FormWindowState.Normal; };
+   f.FormClosing += (sender,e) => {
+     e.Cancel=System.IO.File.Exists(System.IO.Path.Combine(Application.StartupPath,"refuse-close"));
+   };
+   Application.Run(f);
+ }
+}
+"@
+ $target=Join-Path $base 'Orbit.exe'
+ $previous=$target+'.v0.6.5.previous'
+ Copy-Item -LiteralPath $info.FileName -Destination $target
+ Copy-Item -LiteralPath $dummy -Destination $previous
+ $old=Start-Process powershell.exe -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 2' -WindowStyle Hidden -PassThru
+ $info.FileName=$target
+ $info.Arguments="--orbit-updated $($old.Id) 0.6.5 $((Get-FileHash $previous).Hash.ToLower())"
+}
 $process=[Diagnostics.Process]::Start($info)
 $root=[Windows.Automation.AutomationElement]::RootElement
 $cond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$process.Id)
@@ -128,6 +161,50 @@ try {
  (Find '^Google accounts$').Current.Name
  (Find '^demo@example\.com$').Current.Name
  (Find '^82%$').Current.Name
+ if($Lifecycle){
+  if((Test-Path -LiteralPath $previous) -or !$old.HasExited){throw 'Update handoff failed'}
+  'Update handoff and cleanup OK'
+  $desktop=Start-Process -FilePath $dummy -PassThru -WindowStyle Hidden
+  [void]$desktop.WaitForInputIdle(5000)
+  Click '^OpenCode$'
+  (Find '^saved$' 8).Current.Name
+  $auth=Join-Path $base '.local\share\opencode\auth.json'
+  $before=(Get-FileHash $auth).Hash
+  Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class FixtureClick { [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l); }'
+  function AnswerSwitch($pattern,$id){
+   $control=Find $pattern 6
+   $running=@(Get-Process -Name OpenCode,'OpenCode Desktop' -ErrorAction SilentlyContinue)
+   if($running.Count -ne 1 -or $running[0].Id -ne $desktop.Id -or $running[0].Path -ne $dummy){throw 'Unexpected desktop app'}
+   if($control.Current.ClassName -ne "Button" -or $control.Current.AutomationId -notin $id -or !$control.Current.NativeWindowHandle){throw 'Unexpected dialog control'}
+   if(![FixtureClick]::PostMessage([IntPtr]$control.Current.NativeWindowHandle,245,[IntPtr]::Zero,[IntPtr]::Zero)){throw 'Dialog click failed'}
+  }
+  Click '^Switch$' 1
+  AnswerSwitch '^No$' '7'
+  (Find 'Account switch cancelled' 6).Current.Name
+  if($desktop.HasExited -or (Get-FileHash $auth).Hash -ne $before){throw 'Cancel changed state'}
+  New-Item -ItemType File -Path $refuse | Out-Null
+  Click '^Switch$' 1
+  AnswerSwitch '^Yes$' '6'
+  Start-Sleep -Milliseconds 500
+  $process.Refresh()
+  if(!$process.CloseMainWindow()){throw 'Could not test closing Orbit during switch'}
+  (Find 'Orbit is updating or changing accounts' 6).Current.Name
+  AnswerSwitch '^OK$' @('1','2')
+  (Find 'The app is still running' 22).Current.Name
+  if($desktop.HasExited -or (Get-FileHash $auth).Hash -ne $before){throw 'Refused close changed state'}
+  Remove-Item -LiteralPath $refuse
+  Click '^Switch$' 1
+  AnswerSwitch '^Yes$' '6'
+  if(!$desktop.WaitForExit(6000)){throw 'Fixture did not close'}
+  $timer.Restart()
+  do {
+   Start-Sleep -Milliseconds 150
+   $new=@(Get-Process -Name OpenCode -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $dummy -and $_.MainWindowHandle -ne 0})
+  } while(!$new.Count -and $timer.Elapsed.TotalSeconds -lt 8)
+  if($new.Count -ne 1 -or (Get-Content -Raw $auth) -notmatch 'fixture-switch'){throw 'Failed to switch and restart'}
+  'Close, switch and reopen OK'
+  return
+ }
  # Desktop usage must work before any Claude Code account is captured.
  Click '^Claude$'
  (Find 'has not recorded usage percentages').Current.Name
@@ -186,6 +263,13 @@ try {
  if(!$process.CloseMainWindow() -or !$process.WaitForExit(8000)){throw 'App did not exit when closing main window'}
  'Inline accounts OK'
 } finally {
+ if($Lifecycle){
+  if(Test-Path -LiteralPath $refuse){Remove-Item -LiteralPath $refuse}
+  Get-Process -Name OpenCode -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $dummy} | ForEach-Object {
+   [void]$_.CloseMainWindow()
+   [void]$_.WaitForExit(3000)
+  }
+ }
  if($process -and !$process.HasExited){$process.Kill()}
  if(Test-Path $base){Remove-Item -Path $base -Recurse -Force -ErrorAction SilentlyContinue}
 }

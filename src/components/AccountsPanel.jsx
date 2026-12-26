@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import AccountPlan from "./AccountPlan.jsx";
 import { tr, locale } from "../lib/i18n.js";
 import { invoke } from "@tauri-apps/api/core";
@@ -16,6 +17,16 @@ import {
   Zap,
 } from "lucide-react";
 import { switchAccount } from "../lib/googleFlow.js";
+
+const loginStages = {
+  "download": "Đang tải Antigravity CLI",
+  "verify": "Đang xác minh Antigravity CLI…",
+  "checking": "Đang kiểm tra phiên Google…",
+  "link": "Đang lấy liên kết đăng nhập Google…",
+  "opening": "Đang mở Chrome…",
+  "confirm": "Đang chờ bạn xác nhận trên Chrome…",
+  "refresh": "Đang cập nhật thông tin tài khoản…"
+};
 
 const fmt = (date) =>
   new Date(date).toLocaleString(locale(), {
@@ -63,6 +74,7 @@ export default function AccountsPanel({
 }) {
   const [data, set] = useState({ list: [], active: "" }),
     [busy, wait] = useState(tr("Đọc tài khoản…")),
+    [login, setLogin] = useState(null),
     [error, fail] = useState(""),
     [profiles, options] = useState([]),
     [edit, form] = useState(null),
@@ -137,11 +149,16 @@ export default function AccountsPanel({
     });
 
   function loginTarget(target) {
-    const title = data.cli_found === false
-      ? tr("Đang cài Antigravity CLI và đăng nhập…")
-      : `${tr("Đang đăng nhập qua")} ${target.profile}…`;
-    run(title, async () => {
-      const result = await switchAccount(target, data.active);
+    const update = ({ stage, percent }) => {
+      const text = tr(loginStages[stage]);
+      wait(text);
+      setLogin({ text, percent, profile: target.profile });
+    };
+    run(tr(loginStages.checking), async () => {
+      update({ stage: "checking" });
+      const result = await switchAccount(target, data.active, update).finally(
+        () => setLogin(null),
+      );
       if (result.state) publish(result.state);
       if (result.message) say(result.message);
       if (!result.ok) throw result.error;
@@ -254,12 +271,26 @@ export default function AccountsPanel({
           )}
         </div>
       )}
-      {busy && (
+      {login && !hidden && createPortal(
+        <div className="loginProgress" role="status" aria-live="polite">
+          <RefreshCw className="spin" size={17} aria-hidden="true" />
+          <div>
+            <strong>{login.text}</strong>
+            <small>Chrome · {login.profile}</small>
+            {login.percent != null && (
+              <progress aria-label={login.text} max={100} value={login.percent} />
+            )}
+          </div>
+          {login.percent != null && <b>{login.percent}%</b>}
+        </div>,
+        document.body,
+      )}
+      {busy && !login && (
         <p role="status" className="googleStatus">
           {busy}
         </p>
       )}
-      {(error || data.notice) && (
+      {(error || (!login && data.notice)) && (
         <div className="warn">{tr(error || data.notice)}</div>
       )}
       {notice && <p className="googleNote">{tr(notice)}</p>}
