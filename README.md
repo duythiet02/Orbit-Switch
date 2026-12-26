@@ -7,8 +7,8 @@
     <a href="https://github.com/duythiet02/Orbit-Switch/stargazers"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/stars.svg" height="32" alt="GitHub stars"></a>
     <a href="https://github.com/duythiet02/Orbit-Switch/forks"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/forks.svg" height="32" alt="GitHub forks"></a>
   </p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.1/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.1">v0.6.1 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.2/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.2">v0.6.2 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
   <p><a href="https://duythiet02.github.io/Orbit-Switch/">Website</a> · <a href="docs/images/tour.gif">Screenshot tour</a></p>
 </div>
 
@@ -18,11 +18,13 @@
 
 ## Get started
 
-1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.1/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
+1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.2/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
 2. Select an app in the sidebar. Use **Accounts** to manage sign-ins or **Add API** to configure a provider.
 3. Choose a compatible connection and select **Apply**. For automatic failover, start **Local Router** and add a fallback step.
 
 Orbit opens in English by default. Choose Vietnamese under **Settings & backup** to switch languages. Orbit remembers your choice.
+
+**Updates** — If you use v0.6.1 or earlier, download v0.6.2 manually. Orbit checks GitHub Releases at startup and every six hours. Click the version in the sidebar to check anytime. Only selecting **Update Orbit** downloads and replaces the executable. Orbit verifies the GitHub SHA-256 digest and keeps the previous file alongside it. Close and reopen Orbit to use the new version.
 
 <details>
 <summary>Verify the unsigned Windows executable</summary>
@@ -33,7 +35,7 @@ Run this command in PowerShell from the download folder and compare the result w
 (Get-FileHash .\Orbit.exe -Algorithm SHA256).Hash
 ```
 
-`0B3256D1D7627A81BEB03A886A2798EC6FAC5C2F730CB9E54D62696FE09B01F2`
+`88CAFA0DC9CA4A8EA31AF660B8D4591ECDDCA92CF28252C954824592216DBF09`
 
 </details>
 

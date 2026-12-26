@@ -2,6 +2,7 @@
 //! Covers Codex, Claude Code, Gemini CLI, OpenCode, and Claude Desktop (Chrome link).
 //! Never exports snapshots, never exposes raw tokens to the UI, never touches Electron DBs.
 use super::*;
+mod codex_login;
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Write},
@@ -83,9 +84,13 @@ pub fn extract_allowed_url(app: &str, line: &str) -> Option<String> {
         "open" => &[],
         _ => return None,
     };
+    // CLI color sequences and terminal tree borders can touch the URL.
+    let line = line.replace('\x1b', " ");
     for token in line.split_whitespace() {
-        let trimmed =
-            token.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ','));
+        let trimmed = token
+            .trim_start_matches(|c: char| matches!(c, '[' | ';' | 'm' | '0'..='9'))
+            .trim_start_matches(['│', '└', '├', '─', '>'])
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ','));
         if !trimmed.starts_with("https://") {
             continue;
         }
@@ -100,6 +105,9 @@ pub fn extract_allowed_url(app: &str, line: &str) -> Option<String> {
             continue;
         }
         let host = url.host_str().unwrap_or("");
+        if app == "claude_code" && !url.path().contains("oauth") && !url.path().contains("login") {
+            continue;
+        }
         if allowed_hosts.is_empty() || allowed_hosts.contains(&host) {
             return Some(url.to_string());
         }
@@ -784,21 +792,21 @@ fn pump_output<Rd: std::io::Read>(source: Rd, app: &str, profile: &str, opened: 
     }
 }
 
-pub fn terminal_login(app: &str, profile: &str) {
+pub fn terminal_login(app: &str, profile: &str) -> bool {
     use windows_sys::Win32::System::Console::AllocConsole;
     if !matches!(app, "codex" | "claude_code" | "gemini_cli" | "open") {
-        return;
+        return false;
     }
     if google::check_profile(profile).is_err() || unsafe { AllocConsole() } == 0 {
-        return;
+        return false;
     }
     let Some(exe) = find_cli(app) else {
         println!("Orbit: Chua cai dat CLI chinh thuc cho {app}. Dang mo trang dang nhap Chrome...");
         let _ = google::browse(profile, login_web_url(app));
-        return;
+        return false;
     };
     let Ok(input) = fs::File::open("CONIN$") else {
-        return;
+        return false;
     };
     println!(
         "Orbit | Dang nhap {app} qua Chrome ({profile})\nHoan tat xac thuc tren trinh duyet Chrome vua mo.\n"
@@ -822,7 +830,7 @@ pub fn terminal_login(app: &str, profile: &str) {
         .stderr(Stdio::piped())
         .spawn()
     else {
-        return;
+        return false;
     };
     let opened = Arc::new(AtomicBool::new(false));
     let other = opened.clone();
@@ -836,7 +844,7 @@ pub fn terminal_login(app: &str, profile: &str) {
         s.spawn(move || pump_output(err, &app_owned, &profile_owned, other));
         pump_output(out, &app_owned2, &profile_owned2, opened);
     });
-    let _ = child.wait();
+    child.wait().is_ok_and(|exit| exit.success())
 }
 
 async fn run_auto_callback_cli(exe: &Path, home: &Path, app: &str, profile: &str) -> R<()> {
@@ -893,8 +901,8 @@ async fn run_auto_callback_cli(exe: &Path, home: &Path, app: &str, profile: &str
     }
 
     match tokio::time::timeout(Duration::from_secs(180), child.wait()).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(_)) => Err("Quá trình đăng nhập gặp lỗi.".into()),
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(_) => Err("Quá trình đăng nhập gặp lỗi.".into()),
         Err(_) => {
             let _ = child.kill().await;
             Err("Hết thời gian chờ xác nhận trên Chrome (180s).".into())
@@ -923,8 +931,45 @@ pub fn open_app_chrome(app: String, profile: String) -> R<()> {
     google::browse(&profile, login_web_url(&app))
 }
 
+fn fresh_login(app: &str, files: &SessionFiles, previous: Option<&SessionFiles>) -> bool {
+    let key = match app {
+        "claude_code" => "credentials.json",
+        "gemini_cli" => "oauth_creds.json",
+        "open" => "auth.json",
+        _ => return false,
+    };
+    let Some(Some(raw)) = files.get(key) else {
+        return false;
+    };
+    if previous.and_then(|old| old.get(key)) == files.get(key) {
+        return false;
+    }
+    let Ok(auth) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    match app {
+        "claude_code" => auth["claudeAiOauth"]["accessToken"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "gemini_cli" => ["access_token", "refresh_token"]
+            .iter()
+            .any(|k| auth[*k].as_str().is_some_and(|s| !s.is_empty())),
+        "open" => auth
+            .as_object()
+            .is_some_and(|providers| !providers.is_empty()),
+        _ => false,
+    }
+}
+
 #[tauri::command]
 pub async fn app_account_login(app: String, profile: String, label: String) -> R<Value> {
+    static SIGN_IN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = SIGN_IN
+        .try_lock()
+        .map_err(|_| "Một phiên đăng nhập đang chờ xác nhận.")?;
+    if !supports_snapshot(&app) && app != "claude" {
+        return Err("Ứng dụng không hợp lệ.".into());
+    }
     google::check_profile(&profile)?;
     google::chrome()?;
     let home = folder("USERPROFILE")?;
@@ -932,6 +977,9 @@ pub async fn app_account_login(app: String, profile: String, label: String) -> R
 
     // Claude Desktop or missing official CLI -> open Chrome directly on the chosen profile
     let Some(exe) = find_cli(&app) else {
+        if app == "codex" {
+            return Err("Hãy cài Codex CLI để đăng nhập qua Chrome.".into());
+        }
         google::browse(&profile, login_web_url(&app))?;
         let mut book = read_book(&dir)?;
         let display = if label.trim().is_empty() {
@@ -960,6 +1008,9 @@ pub async fn app_account_login(app: String, profile: String, label: String) -> R
         return Ok(sanitize_response(&app, &home, &book, msg));
     };
 
+    if app == "codex" {
+        return codex_login::login(&exe, &home, &dir, &profile, &label).await;
+    }
     if app == "claude" {
         google::browse(&profile, login_web_url(&app))?;
         let book = read_book(&dir)?;
@@ -989,7 +1040,7 @@ pub async fn app_account_login(app: String, profile: String, label: String) -> R
         None
     };
 
-    let auto_callback = matches!(app.as_str(), "codex" | "claude_code");
+    let auto_callback = app == "claude_code";
     let login_res = if auto_callback {
         // Clear local slot so CLI triggers fresh OAuth WITHOUT calling logout
         if prev_snapshot.is_some() {
@@ -1007,27 +1058,35 @@ pub async fn app_account_login(app: String, profile: String, label: String) -> R
             .wait()
             .await
             .map_err(|_| "Không nhận được trạng thái đăng nhập CLI.".to_owned())
-            .map(|_| ())
+            .and_then(|exit| {
+                exit.success()
+                    .then_some(())
+                    .ok_or_else(|| "Quá trình đăng nhập gặp lỗi.".to_owned())
+            })
     };
 
     let (now_live, detected_label, _) = detect_live(&home, &app);
-    if login_res.is_err() || !now_live {
+    let login_res = login_res.and_then(|_| {
+        let (files, _) = capture_files(&home, &app)?;
+        if !now_live || !fresh_login(&app, &files, prev_snapshot.as_ref().map(|s| &s.0)) {
+            return Err("Chưa hoàn tất đăng nhập (đã giữ lại phiên trước đó).".into());
+        }
+        Ok(())
+    });
+    if let Err(error) = login_res {
         // Roll back previous session so user NEVER loses an active login
         if let Some((prev_files, prev_oauth)) = prev_snapshot {
             restore_files(&home, &app, &prev_files, &prev_oauth)?;
         }
-        let book = read_book(&dir)?;
-        let msg = login_res
-            .err()
-            .unwrap_or_else(|| "Chưa hoàn tất đăng nhập (đã giữ lại phiên trước đó).".into());
-        return Ok(sanitize_response(&app, &home, &book, &msg));
+        return Err(error);
     }
 
-    let final_label = if label.trim().is_empty() {
-        detected_label
-    } else {
-        label.trim().to_owned()
-    };
+    let final_label =
+        if label.trim().is_empty() || (label.contains('@') && detected_label.contains('@')) {
+            detected_label
+        } else {
+            label.trim().to_owned()
+        };
     app_accounts_at(
         &home,
         &dir,
@@ -1088,4 +1147,34 @@ fn switch_keeps_previously_unlisted_account() {
         call("switch", "b@example.com").unwrap()["active_label"],
         "b@example.com"
     );
+}
+
+#[test]
+fn login_requires_new_session_data() {
+    for (app, key, raw) in [
+        (
+            "claude_code",
+            "credentials.json",
+            r#"{"claudeAiOauth":{"accessToken":"test"}}"#,
+        ),
+        (
+            "gemini_cli",
+            "oauth_creds.json",
+            r#"{"refresh_token":"test"}"#,
+        ),
+        (
+            "open",
+            "auth.json",
+            r#"{"provider":{"type":"api","key":"test"}}"#,
+        ),
+    ] {
+        let files = SessionFiles::from([(key.into(), Some(raw.into()))]);
+        assert!(fresh_login(app, &files, None));
+        assert!(!fresh_login(app, &files, Some(&files)));
+        assert!(!fresh_login("claude", &files, None));
+        for invalid in ["{}", "null", "broken"] {
+            let empty = SessionFiles::from([(key.into(), Some(invalid.into()))]);
+            assert!(!fresh_login(app, &empty, None));
+        }
+    }
 }

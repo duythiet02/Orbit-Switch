@@ -318,15 +318,49 @@ pub fn chrome_profiles() -> R<Vec<Value>> {
     Ok(rows)
 }
 
-pub fn browse(profile: &str, url: &str) -> R<()> {
-    check_profile(profile)?;
-    Command::new(chrome()?)
+fn profile_command(exe: &Path, root: &Path, profile: &str) -> R<Command> {
+    if !valid_profile(profile) || !root.join(profile).is_dir() {
+        return Err("Hồ sơ Chrome không còn tồn tại. Chọn hồ sơ khác.".into());
+    }
+    let mut command = Command::new(exe);
+    let mut data = std::ffi::OsString::from("--user-data-dir=");
+    data.push(root);
+    command
+        .arg(data)
         .arg(format!("--profile-directory={profile}"))
-        .arg("--new-window")
+        .arg("--new-window");
+    Ok(command)
+}
+
+pub fn browse(profile: &str, url: &str) -> R<()> {
+    profile_command(&chrome()?, &user_data()?, profile)?
         .arg(url)
         .spawn()
         .map_err(|_| "Không mở được Chrome")?;
     Ok(())
+}
+
+#[test]
+fn chrome_profile_is_explicit_and_never_falls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("User Data");
+    let exe = Path::new("chrome.exe");
+    for profile in ["Default", "Profile 7"] {
+        fs::create_dir_all(root.join(profile)).unwrap();
+        let command = profile_command(exe, &root, profile).unwrap();
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args[0],
+            std::ffi::OsStr::new(&format!("--user-data-dir={}", root.display()))
+        );
+        assert_eq!(
+            args[1],
+            std::ffi::OsStr::new(&format!("--profile-directory={profile}"))
+        );
+    }
+    for invalid in ["", "Profile 8", "../Default", "Default --guest"] {
+        assert!(profile_command(exe, &root, invalid).is_err());
+    }
 }
 
 #[tauri::command]

@@ -7,6 +7,7 @@ mod router;
 mod store;
 mod tools;
 mod tray;
+mod updates;
 mod wincred;
 
 use serde::{Deserialize, Serialize};
@@ -652,7 +653,9 @@ fn main() {
         .and_then(|arg| arg.strip_prefix("--orbit-app-login=").map(str::to_owned))
     {
         if let Some((app, profile)) = spec.split_once(':') {
-            accounts::terminal_login(app, profile);
+            if !accounts::terminal_login(app, profile) {
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -671,6 +674,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             open_support_page,
+            updates::check_update,
+            updates::install_update,
             manage,
             models,
             speed_test,

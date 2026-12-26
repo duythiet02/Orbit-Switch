@@ -28,10 +28,13 @@ import RouterView from "./views/RouterView.jsx";
 import WorkspaceToolsView from "./views/WorkspaceToolsView.jsx";
 import UsageView from "./views/UsageView.jsx";
 import SettingsView from "./views/SettingsView.jsx";
+import { UpdateNotice, useUpdates } from "./components/UpdateNotice.jsx";
+import { version } from "../package.json";
 
 const channel = new Channel();
 
 export default function App() {
+  const updates = useUpdates();
   const [lang, setLang] = useState(language);
   const [dark, setDark] = useState(localStorage.orbitDark === "yes");
   const [section, setSection] = useState("app"); // app | router | tools | usage | settings
@@ -451,7 +454,15 @@ export default function App() {
         <div className="sideFooter">
           <ShieldCheck />
           <span>Orbit</span>
-          <span className="sideVersion">v0.6.1</span>
+          <button
+            className="sideVersion"
+            title={tr("Kiểm tra cập nhật")}
+            aria-label={tr("Kiểm tra cập nhật")}
+            disabled={!!(updates.state.installing || updates.state.checking || updates.state.installed)}
+            onClick={() => updates.check(true)}
+          >
+            v{version}{updates.state.offline ? " !" : ""}
+          </button>
         </div>
         <div className="sideCredit">
           Developed by <strong className="neonText">Duy Thiết</strong>
@@ -506,6 +517,7 @@ export default function App() {
             </div>
           </div>
 
+          <UpdateNotice updates={updates} />
           {error && !modal && <div className="warn">{tr(error)}</div>}
           {note && (
             <div className="notice">

@@ -246,7 +246,7 @@ export default function AppAccountsPanel({ appId, onMessage }) {
             >
               {profiles.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name || p.id} · {p.email || p.id}
+                  {[p.name, p.email, p.id].filter(Boolean).join(" · ")}
                 </option>
               ))}
             </select>
