@@ -11,6 +11,12 @@ using System;
 public class Demo {
  public static void Main(string[] args) {
   string a = String.Join(" ", args);
+  if (a=="--conversation isolated-123" || a=="resume") {
+   string expected=System.IO.Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"),"resume-input");
+   if(System.IO.File.ReadAllText("resume-input")==System.IO.File.ReadAllText(expected))
+    System.IO.File.WriteAllText(System.IO.Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"),"resume-check"),a);
+   return;
+  }
   if (a.StartsWith("-c cli_auth_credentials_store=")) {
    string dir=Environment.GetEnvironmentVariable("LOCALAPPDATA");
    string home=Environment.GetEnvironmentVariable("CODEX_HOME");
@@ -121,10 +127,10 @@ if($Dashboard){
  $authHash=(Get-FileHash $authPath).Hash
 }
 if($Lifecycle){
- if(Get-Process -Name OpenCode,'OpenCode Desktop' -ErrorAction SilentlyContinue){throw 'Close OpenCode before running the isolated lifecycle test.'}
+ if(Get-Process -Name gemini,'gemini-cli' -ErrorAction SilentlyContinue){throw 'Close Gemini CLI before running the isolated lifecycle test.'}
  $sample=$book|ConvertFrom-Json
- $sample.apps | Add-Member -MemberType NoteProperty -Name open -Value @(@{
-   id='saved';label='saved';files=@{'auth.json'='{"fixture-switch":{"type":"api","key":"test"}}'}
+ $sample.apps | Add-Member -MemberType NoteProperty -Name gemini_cli -Value @(@{
+   id='saved';label='saved';files=@{'oauth_creds.json'='{"access_token":"fixture-switch","expiry_date":1000}';'google_accounts.json'='{"active":"saved@example.com"}'}
  })
  $book=$sample|ConvertTo-Json -Depth 10 -Compress
 }
@@ -142,7 +148,7 @@ $info.Arguments=''
 $info.RedirectStandardInput=$false
 $info.RedirectStandardOutput=$false
 if($Lifecycle){
- $dummy=Join-Path $base 'OpenCode.exe'
+ $dummy=Join-Path $base 'gemini.exe'
  $refuse=Join-Path $base 'refuse-close'
  Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -OutputAssembly $dummy -OutputType WindowsApplication -TypeDefinition @"
 using System.Windows.Forms;
@@ -319,6 +325,15 @@ try {
   Click '^Show identities$' 1
   Click '^Codex$' 1
   (Find '72% left' 10).Current.Name
+  ExpandSection '^Smart Safe Switch'
+  $original=Find '^Original project folder$' 8
+  $original.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($base)
+  [IO.File]::WriteAllText((Join-Path $base 'resume-input'),[guid]::NewGuid().ToString())
+  Click '^Open CLI$' 1
+  (Find 'CLI launched' 8).Current.Name
+  Start-Sleep -Milliseconds 700
+  if([IO.File]::ReadAllText((Join-Path $base 'resume-check')) -ne 'resume'){throw 'Wrong resume command'}
+  'Resume launched in original project OK'
   Click '^Remove card$' 1
   (Find 'restore this account for 7 days' 8).Current.Name
   Click '^Remove card$' 1
@@ -379,6 +394,16 @@ try {
   (Find '^#1$' 8).Current.Name
   NoControl 'second@example.com|demo@example.com'
   $hide.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+  ExpandSection '^Smart Safe Switch'
+  $original=Find '^Original project folder$' 8
+  $original.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($base)
+  (Find '^Conversation ID$' 8).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('isolated-123')
+  [IO.File]::WriteAllText((Join-Path $base 'resume-input'),[guid]::NewGuid().ToString())
+  Click '^Open CLI$' 1
+  (Find 'CLI launched' 8).Current.Name
+  Start-Sleep -Milliseconds 700
+  if([IO.File]::ReadAllText((Join-Path $base 'resume-check')) -ne '--conversation isolated-123'){throw 'Wrong resume command'}
+  'Resume launched in original project OK'
   ExpandSection '^Codex CLI project profiles'
   $field=Find '^Project folder$' 8
   $field.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($base)
@@ -396,43 +421,27 @@ try {
   'Update handoff and cleanup OK'
   $desktop=Start-Process -FilePath $dummy -PassThru -WindowStyle Hidden
   [void]$desktop.WaitForInputIdle(5000)
-  Click '^OpenCode$'
+  Click '^Gemini CLI$'
   (Find '^saved$' 8).Current.Name
-  $auth=Join-Path $base '.local\share\opencode\auth.json'
+  $auth=Join-Path $base '.gemini\oauth_creds.json'
   $before=(Get-FileHash $auth).Hash
-  Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class FixtureClick { [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l); }'
-  function AnswerSwitch($pattern,$id){
-   $control=Find $pattern 6
-   $running=@(Get-Process -Name OpenCode,'OpenCode Desktop' -ErrorAction SilentlyContinue)
-   if($running.Count -ne 1 -or $running[0].Id -ne $desktop.Id -or $running[0].Path -ne $dummy){throw 'Unexpected desktop app'}
-   if($control.Current.ClassName -ne "Button" -or $control.Current.AutomationId -notin $id -or !$control.Current.NativeWindowHandle){throw 'Unexpected dialog control'}
-   if(![FixtureClick]::PostMessage([IntPtr]$control.Current.NativeWindowHandle,245,[IntPtr]::Zero,[IntPtr]::Zero)){throw 'Dialog click failed'}
-  }
   Click '^Switch$' 1
-  AnswerSwitch '^No$' '7'
-  (Find 'Account switch cancelled' 6).Current.Name
-  if($desktop.HasExited -or (Get-FileHash $auth).Hash -ne $before){throw 'Cancel changed state'}
-  New-Item -ItemType File -Path $refuse | Out-Null
+  (Find 'Finish your task and exit' 10).Current.Name
+  if($desktop.HasExited -or (Get-FileHash $auth).Hash -ne $before){throw 'Switch interrupted the active task'}
+  $desktop.Refresh()
+  if(!$desktop.CloseMainWindow() -or !$desktop.WaitForExit(6000)){throw 'Fixture did not exit'}
   Click '^Switch$' 1
-  AnswerSwitch '^Yes$' '6'
-  Start-Sleep -Milliseconds 500
-  $process.Refresh()
-  if(!$process.CloseMainWindow()){throw 'Could not test closing Orbit during switch'}
-  (Find 'Orbit is updating or changing accounts' 6).Current.Name
-  AnswerSwitch '^OK$' @('1','2')
-  (Find 'The app is still running' 22).Current.Name
-  if($desktop.HasExited -or (Get-FileHash $auth).Hash -ne $before){throw 'Refused close changed state'}
-  Remove-Item -LiteralPath $refuse
-  Click '^Switch$' 1
-  AnswerSwitch '^Yes$' '6'
-  if(!$desktop.WaitForExit(6000)){throw 'Fixture did not close'}
   $timer.Restart()
-  do {
+  while((Get-Content -Raw $auth) -notmatch 'fixture-switch'){
+   if($timer.Elapsed.TotalSeconds -gt 12){
+    foreach($w in (Windows)){
+     $w.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name } | Where-Object {$_ -match 'failed|cannot|unable|session|switch|retry|error|running|please'}
+    }
+    throw 'Switch failed after task exit'
+   }
    Start-Sleep -Milliseconds 150
-   $new=@(Get-Process -Name OpenCode -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $dummy -and $_.MainWindowHandle -ne 0})
-  } while(!$new.Count -and $timer.Elapsed.TotalSeconds -lt 8)
-  if($new.Count -ne 1 -or (Get-Content -Raw $auth) -notmatch 'fixture-switch'){throw 'Failed to switch and restart'}
-  'Close, switch and reopen OK'
+  }
+  'Smart Safe Switch kept the app alive and switched only after exit'
   return
  }
  # Desktop usage must work before any Claude Code account is captured.
@@ -495,7 +504,7 @@ try {
 } finally {
  if($Lifecycle){
   if(Test-Path -LiteralPath $refuse){Remove-Item -LiteralPath $refuse}
-  Get-Process -Name OpenCode -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $dummy} | ForEach-Object {
+  Get-Process -Name gemini -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $dummy} | ForEach-Object {
    [void]$_.CloseMainWindow()
    [void]$_.WaitForExit(3000)
   }

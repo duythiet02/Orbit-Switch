@@ -846,10 +846,7 @@ fn find_in_path(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
-#[tauri::command]
-pub async fn launch_project(path: String) -> R<()> {
-    use sha2::{Digest, Sha256};
-    use std::os::windows::process::CommandExt;
+fn project_dir(path: String) -> R<PathBuf> {
     if !matches!(Path::new(&path).components().next(), Some(std::path::Component::Prefix(p))
         if matches!(p.kind(), std::path::Prefix::Disk(_)))
         || !Path::new(&path).is_absolute()
@@ -863,22 +860,98 @@ pub async fn launch_project(path: String) -> R<()> {
     {
         return Err("Choose a local folder.".into());
     }
-    let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
+    Ok(project)
+}
+async fn codex_binary(dir: &Path) -> R<PathBuf> {
     let exe = match find_cli("codex")
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
     {
         Some(exe) => exe,
         None => {
-            let file = codex_install::path(&dir);
+            let file = codex_install::path(dir);
             if !tokio::task::spawn_blocking(move || codex_install::verified(&file))
                 .await
                 .map_err(|_| "CLI verification failed.")??
             {
                 return Err("Install the official Codex executable first.".into());
             }
-            codex_install::path(&dir)
+            codex_install::path(dir)
         }
     };
+    Ok(exe)
+}
+
+fn resume_args(app: &str, id: &str) -> R<Vec<String>> {
+    match app {
+        "agy"
+            if (1..=128).contains(&id.len())
+                && id.as_bytes()[0].is_ascii_alphanumeric()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) =>
+        {
+            Ok(vec!["--conversation".into(), id.into()])
+        }
+        "codex" => Ok(vec!["resume".into()]),
+        "claude_code" | "gemini_cli" => Ok(vec!["--resume".into()]),
+        "open" => Ok(vec![]),
+        _ => Err("Invalid app or conversation ID.".into()),
+    }
+}
+
+#[tauri::command]
+pub async fn resume_task(app: String, path: String, id: String) -> R<()> {
+    use std::os::windows::process::CommandExt;
+    let args = resume_args(&app, &id)?;
+    let project = project_dir(path)?;
+    let _guard = updates::APP_CHANGE
+        .try_lock()
+        .map_err(|_| "Account change in progress.")?;
+    let exe = match app.as_str() {
+        "agy" => google::cli()?,
+        "codex" => codex_binary(&folder("LOCALAPPDATA")?.join("OrbitDirect")).await?,
+        _ => find_cli(&app).ok_or("CLI unavailable. Use the command in your terminal.")?,
+    };
+    if !exe.is_absolute()
+        || !exe
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return Err("Use the command in your terminal for script-based installations.".into());
+    }
+    std::process::Command::new(exe)
+        .current_dir(project)
+        .args(args)
+        .creation_flags(0x10)
+        .spawn()
+        .map_err(|_| "Cannot open CLI. Use your terminal.")?;
+    Ok(())
+}
+
+#[test]
+fn only_resume_explicit_conversations() {
+    for bad in ["", "--continue", "a b", "a&b", "../secret"] {
+        assert!(resume_args("agy", bad).is_err())
+    }
+    assert_eq!(
+        resume_args("agy", "abc-123").unwrap(),
+        ["--conversation", "abc-123"]
+    );
+    assert_eq!(resume_args("codex", "").unwrap(), ["resume"]);
+    for app in ["claude_code", "gemini_cli"] {
+        assert_eq!(resume_args(app, "").unwrap(), ["--resume"])
+    }
+    assert!(resume_args("open", "").unwrap().is_empty());
+    assert!(resume_args("claude", "").is_err());
+}
+
+#[tauri::command]
+pub async fn launch_project(path: String) -> R<()> {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::process::CommandExt;
+    let project = project_dir(path)?;
+    let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
+    let exe = codex_binary(&dir).await?;
     let id = Sha256::digest(project.as_os_str().as_encoded_bytes());
     let home = dir.join("projects").join(format!("{id:x}"));
     fs::create_dir_all(&home).map_err(|_| "Cannot create project profile.")?;
@@ -1201,6 +1274,9 @@ pub async fn app_account_login(
         None
     };
     let _guard = session_guard(&dir)?;
+    if app == "claude" {
+        return login_account(app, profile, label, codex).await;
+    }
     let provider = app.clone();
     desktop::change(window, &provider, login_account(app, profile, label, codex)).await
 }

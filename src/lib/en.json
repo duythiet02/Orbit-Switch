@@ -1,4 +1,6 @@
 {
+  "Smart Safe Switch · Hãy hoàn tất công việc và thoát ứng dụng cùng CLI rồi thử lại. Phiên hiện tại được giữ nguyên.": "Smart Safe Switch · Finish your task and exit the app and CLI before retrying. Your session is unchanged.",
+  "Không kiểm tra được ứng dụng đang chạy. Đã giữ nguyên phiên, hãy thử lại.": "Unable to check running apps. Your session is unchanged. Please retry.",
   "Đã hoãn chuyển nền vì Antigravity hoặc CLI đang chạy.": "Background switch deferred while Antigravity or its CLI is running.",
   "Tổng quan hạn mức": "Quota dashboard",
   "Tổng quan": "Dashboard",

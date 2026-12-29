@@ -1,3 +1,4 @@
+import SafeSwitch from "./SafeSwitch.jsx";
 import React, { useEffect, useState } from "react";
 import AccountPlan from "./AccountPlan.jsx";
 import { tr, locale } from "../lib/i18n.js";
@@ -453,6 +454,7 @@ export default function AppAccountsPanel({ appId, onMessage, privacy }) {
         </div>
       </div>
 
+      <SafeSwitch app={appId} busy={busy} />
       {appId === "claude" && (
         <>
           <DesktopUsage refreshKey={data} />

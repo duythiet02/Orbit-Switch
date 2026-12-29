@@ -7,8 +7,8 @@
     <a href="https://github.com/duythiet02/Orbit-Switch/stargazers"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/stars.svg" height="32" alt="GitHub stars"></a>
     <a href="https://github.com/duythiet02/Orbit-Switch/forks"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/forks.svg" height="32" alt="GitHub forks"></a>
   </p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.7/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.7">v0.6.7 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.8/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.8">v0.6.8 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
   <p><a href="https://duythiet02.github.io/Orbit-Switch/">Website</a> · <a href="docs/images/tour.gif">Screenshot tour</a></p>
 </div>
 
@@ -18,13 +18,21 @@
 
 ## Get started
 
-1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.7/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
+1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.8/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
 2. Select an app in the sidebar. Use **Accounts** to manage sign-ins or **Add API** to configure a provider.
 3. Choose a compatible connection and select **Apply**. For automatic failover, start **Local Router** and add a fallback step.
 
 Orbit opens in English by default. Choose Vietnamese under **Settings & backup** to switch languages. Orbit remembers your choice.
 
-### New in v0.6.7
+### New in v0.6.8 · Smart Safe Switch
+
+Orbit checks for known Windows apps and CLI processes before replacing a saved session. If the tool is running, Orbit keeps the current session in place. Finish or save your work, exit the tool and retry. If you enabled Antigravity auto-switch, Orbit checks again on a scheduled refresh.
+
+Open **Smart Safe Switch → Resume a task** to return to a saved conversation in the original trusted project folder. Antigravity requires a conversation ID. Claude Desktop uses its own history. The new account must have access to the conversation.
+
+Orbit cannot transfer a running task between accounts. Remote jobs, WSL and custom launchers may be invisible to the process check.
+
+### Account management
 
 - **Dashboard.** Search accounts across all six tools and check supported quotas without switching sessions. Inactive Antigravity accounts show their last recorded readings. Press **Ctrl + Shift + H** in Orbit to hide account identities.
 - **Faster sign-in.** Open the selected Chrome profile with **Web sign-in only** to leave the CLI session unchanged. For Codex, you can download and verify the CLI before starting a CLI sign-in.
@@ -36,7 +44,7 @@ Orbit opens in English by default. Choose Vietnamese under **Settings & backup**
 
 **Antigravity setup** — Sign in to Antigravity with your linked Chrome profile. If Orbit cannot find the CLI, it downloads the Windows x64 binary directly from Google (about 320 MB), verifies its SHA-512 digest, and continues automatically. Switching to a saved session also triggers setup if needed.
 
-**Upgrading to v0.6.7** — On v0.6.6, approve the update and Orbit will restart automatically. On v0.6.2–v0.6.5, click the version in the sidebar, select **Update Orbit**, then close and reopen Orbit manually. On v0.6.1 or earlier, download the executable above. Orbit checks GitHub at startup and every six hours, waits for your approval and verifies the SHA-256 digest before installing.
+**Upgrading to v0.6.8** — On v0.6.6 or v0.6.7, approve the update and Orbit will restart automatically. On v0.6.2–v0.6.5, click the version in the sidebar, select **Update Orbit**, then close and reopen Orbit manually. On v0.6.1 or earlier, download the executable above. Orbit checks GitHub at startup and every six hours, waits for your approval and verifies the SHA-256 digest before installing.
 
 <details>
 <summary>Verify the unsigned Windows executable</summary>
@@ -47,7 +55,7 @@ Run this command in PowerShell from the download folder and compare the result w
 (Get-FileHash .\Orbit.exe -Algorithm SHA256).Hash
 ```
 
-`68A672FEE008933E61677B59A2589C30BFC7F65511BCB18906A43EE74960D537`
+`26E088C51A4B1876751875D1FDAAD1ECA39C461A40A51912F5E5FD06F5471BA4`
 
 </details>
 

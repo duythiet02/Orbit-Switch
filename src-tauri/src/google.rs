@@ -932,6 +932,9 @@ async fn accounts_action(
                     return Err("Đã hoãn chuyển nền vì Antigravity hoặc CLI đang chạy.".into());
                 }
             }
+            if !desktop::agy_idle() {
+                return Err(desktop::DEFERRED.into());
+            }
             // Save the outgoing account before changing the credential slot.
             let prev_snap = capture_live_snapshot(&home);
             if !active.is_empty() {

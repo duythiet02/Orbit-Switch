@@ -704,6 +704,7 @@ fn main() {
             google::google_accounts,
             tray::quota_status,
             accounts::launch_project,
+            accounts::resume_task,
             google::google_login,
             google::chrome_profiles,
             google::open_chrome,

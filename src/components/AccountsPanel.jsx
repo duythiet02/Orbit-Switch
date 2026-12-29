@@ -1,3 +1,4 @@
+import SafeSwitch from "./SafeSwitch.jsx";
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import AccountPlan from "./AccountPlan.jsx";
@@ -161,7 +162,10 @@ export default function AccountsPanel({
       subscription,
       expected: switching ? data.active : null,
     }).catch(e => {
-      if (switching && !String(e).startsWith("Đã hoãn chuyển nền")) report("failed");
+      if (switching) {
+        if (/^(Đã hoãn chuyển nền|Smart Safe Switch)/.test(String(e))) lastAttempt.current = 0;
+        else report("failed");
+      }
       throw e;
     });
     if (switching) report("switch");
@@ -486,6 +490,7 @@ export default function AccountsPanel({
           {threshold > 0 && <small>{tr("Kiểm tra mỗi 5 phút khi mở mục này · Dùng phiên đã lưu với hạn mức trong 1 giờ qua")}</small>}
         </label>
       )}
+      <SafeSwitch app="agy" busy={busy} />
       {!edit && !confirm && <AccountTools toolsRef={tools} data={data} busy={busy}
         privacy={privacy} togglePrivacy={togglePrivacy} options={options} change={change}
         switchTo={quickSwitch} action={(op,email,profile)=>run(tr("Đang cập nhật…"),()=>call(op,email,profile))}/>}
