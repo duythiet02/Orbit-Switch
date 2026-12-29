@@ -14,11 +14,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: main
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           ref: badges
           path: badges
       - run: node docs/press/badges.mjs
+        env:
+          ORBIT_METRICS_TOKEN: ${{ github.token }}
       - working-directory: badges
         run: |
           git add -- downloads.svg stars.svg forks.svg
