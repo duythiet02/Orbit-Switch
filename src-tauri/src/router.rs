@@ -88,8 +88,20 @@ pub struct Combo {
     pub steps: Vec<ComboStep>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Default, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Scheduling {
+    #[default]
+    Ordered,
+    Sticky,
+    Balanced,
+    Fastest,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct RouterConfig {
+    #[serde(default)]
+    pub scheduling: Scheduling,
     #[serde(default = "default_port")]
     pub port: u16,
     #[serde(default = "generate_local_token")]
@@ -112,6 +124,7 @@ impl Default for RouterConfig {
     fn default() -> Self {
         Self {
             port: default_port(),
+            scheduling: Scheduling::Ordered,
             token: generate_local_token(),
             active_combo: default_active_combo(),
             combos: vec![Combo {
@@ -180,6 +193,7 @@ pub struct RequestLogEntry {
 }
 
 pub struct RuntimeState {
+    rotation: AtomicU64,
     pub config: RwLock<RouterConfig>,
     pub profiles: RwLock<Vec<Profile>>,
     pub circuits: Mutex<BTreeMap<String, CircuitState>>,
@@ -199,6 +213,7 @@ impl RuntimeState {
             .unwrap_or_default();
         Self {
             config: RwLock::new(config),
+            rotation: AtomicU64::new(0),
             profiles: RwLock::new(profiles),
             circuits: Mutex::new(BTreeMap::new()),
             logs: Mutex::new(VecDeque::with_capacity(200)),
@@ -486,10 +501,56 @@ fn resolve_candidates(state: &RuntimeState, requested_model: &str) -> (String, V
         }
     }
     if ready.is_empty() && !cooling.is_empty() {
+        cooling.retain(|(_, c)| {
+            circuits
+                .get(&c.profile.id)
+                .is_none_or(|s| !matches!(s.last_status, 429 | 503))
+        });
         cooling.sort_by_key(|(until, _)| *until);
         ready = cooling.into_iter().map(|(_, c)| c).collect();
     }
     (combo_id, ready)
+}
+
+fn schedule(state: &RuntimeState, candidates: &mut [Candidate], session: Option<&str>) {
+    use std::hash::{Hash, Hasher};
+    let count = candidates.len();
+    if count < 2 {
+        return;
+    }
+    let mode = state.config.read().unwrap().scheduling;
+    match mode {
+        Scheduling::Ordered => (),
+        Scheduling::Balanced => {
+            candidates.rotate_left(state.rotation.fetch_add(1, Ordering::Relaxed) as usize % count)
+        }
+        Scheduling::Sticky => {
+            if let Some(key) = session.filter(|s| !s.is_empty() && s.len() <= 256) {
+                candidates.sort_by_cached_key(|c| {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    (key, &c.profile.id, &c.model).hash(&mut h);
+                    h.finish()
+                });
+            }
+        }
+        Scheduling::Fastest => {
+            let logs = state.logs.lock().unwrap();
+            candidates.sort_by_cached_key(|c| {
+                let mut samples: Vec<_> = logs
+                    .iter()
+                    .filter(|l| {
+                        l.profile_id == c.profile.id
+                            && l.model == c.model
+                            && (200..300).contains(&l.status)
+                            && now_ms().saturating_sub(l.at_ms) < 900_000
+                    })
+                    .map(|l| l.ms)
+                    .collect();
+                samples.sort_unstable();
+                samples.get(samples.len() / 2).copied().unwrap_or(u64::MAX)
+            });
+        }
+    }
 }
 
 fn root_url(url: &str) -> &str {
@@ -1090,6 +1151,11 @@ async fn handle_request(state: Arc<RuntimeState>, req: Request<Incoming>) -> Res
             );
         };
 
+    let session = req
+        .headers()
+        .get("x-orbit-session")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let bytes = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
         Err(_) => {
@@ -1116,11 +1182,18 @@ async fn handle_request(state: Arc<RuntimeState>, req: Request<Incoming>) -> Res
     };
     let wants_stream = url_stream || req_json["stream"].as_bool().unwrap_or(false);
 
-    let (combo_id, candidates) = resolve_candidates(&state, &requested_model);
+    let (combo_id, mut candidates) = resolve_candidates(&state, &requested_model);
+    schedule(
+        &state,
+        &mut candidates,
+        session
+            .as_deref()
+            .or_else(|| req_json["prompt_cache_key"].as_str()),
+    );
     if candidates.is_empty() {
         return json_resp(
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error": {"message": "Chưa có nhà cung cấp nào trong Combo hoặc kho Orbit."}}),
+            json!({"error": {"message": "No provider available. Check your fallback chain and rate limits."}}),
         );
     }
 
@@ -1268,11 +1341,32 @@ async fn handle_request(state: Arc<RuntimeState>, req: Request<Incoming>) -> Res
                     }
 
                     // Non-2xx response
-                    let err_msg = format!("HTTP {code}");
+                    let retry_after = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .map(|s| s.clamp(1, 86400));
+                    let reason = match code {
+                        401 | 403 => "authorization",
+                        429 => "rate or quota limit",
+                        408 | 504 => "timeout",
+                        503 | 529 => "capacity",
+                        500..=599 => "upstream server",
+                        _ => "request",
+                    };
+                    let err_msg = format!("HTTP {code} · {reason}");
                     last_status = code;
                     last_error = err_msg.clone();
                     if is_retryable_status(code) {
                         trip_circuit(&state, &cand.profile.id, code, &err_msg);
+                        if let (429 | 503, Some(seconds)) = (code, retry_after) {
+                            let mut map = state.circuits.lock().unwrap();
+                            let entry = map.entry(cand.profile.id.clone()).or_default();
+                            entry.open_until_ms =
+                                entry.open_until_ms.max(now_ms() + seconds * 1000);
+                            break;
+                        }
                         if matches!(code, 401 | 403 | 429) || try_idx + 1 >= tries {
                             break;
                         }
@@ -1557,6 +1651,7 @@ mod router_tests {
         };
         let cfg = RouterConfig {
             port: 0,
+            scheduling: Scheduling::Ordered,
             token: "orbit-local-testtoken".into(),
             active_combo: "default".into(),
             combos: vec![Combo {
@@ -1587,6 +1682,24 @@ mod router_tests {
             state: Arc::new(RuntimeState::new(cfg, vec![p1, p2])),
             shutdown: Mutex::new(None),
         };
+        let first = |mode, id| {
+            rm.state.config.write().unwrap().scheduling = mode;
+            let (_, mut choices) = resolve_candidates(&rm.state, "orbit/default");
+            schedule(&rm.state, &mut choices, id);
+            choices[0].profile.id.clone()
+        };
+        assert_eq!(first(Scheduling::Ordered, None), "p1");
+        assert_ne!(
+            first(Scheduling::Balanced, None),
+            first(Scheduling::Balanced, None)
+        );
+        assert_eq!(
+            first(Scheduling::Sticky, Some("conversation")),
+            first(Scheduling::Sticky, Some("conversation"))
+        );
+        assert_eq!(first(Scheduling::Sticky, None), "p1");
+        assert_eq!(first(Scheduling::Fastest, None), "p1");
+        rm.state.config.write().unwrap().scheduling = Scheduling::Ordered;
         let proxy_port = rm.start_on(Some(0), None).await.unwrap();
         let client = reqwest::Client::new();
 

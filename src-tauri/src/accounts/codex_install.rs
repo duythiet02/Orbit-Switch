@@ -28,6 +28,8 @@ pub(super) fn verified(file: &Path) -> R<bool> {
 }
 
 pub(super) async fn install(dir: &Path) -> R<PathBuf> {
+    static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _install=INSTALL.lock().await;
     let dest = path(dir);
     let cached = dest.clone();
     if tokio::task::spawn_blocking(move || verified(&cached))
@@ -129,7 +131,7 @@ async fn isolated_install_login() {
     fs::write(&session, b"{}").unwrap();
     let dir = root.join("OrbitDirect");
     let dest = path(&dir);
-    let login = |profile: &str| login_account("codex".into(), profile.into(), String::new());
+    let login = |profile: &str| login_account("codex".into(), profile.into(), String::new(), None);
     assert!(login("Profile 8").await.is_err());
     assert!(!dest.exists());
     fs::create_dir_all(dest.parent().unwrap()).unwrap();

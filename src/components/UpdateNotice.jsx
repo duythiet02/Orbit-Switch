@@ -14,6 +14,11 @@ export function useUpdates() {
     if (manual) setState({ checking: true });
     try {
       const tag = await invoke("check_update");
+      if (tag && localStorage.orbitAlerts === "yes" && localStorage.orbitAlertedTag !== tag) {
+        invoke("quota_status", { event: "update", left: null })
+          .then(() => { localStorage.orbitAlertedTag = tag; })
+          .catch(error => setState(old => ({...old, error:String(error)})));
+      }
       setState(tag ? { tag } : { current: manual });
     } catch (error) {
       if (manual) setState({ error: String(error) });

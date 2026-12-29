@@ -19,6 +19,43 @@ use windows_sys::Win32::{
 };
 
 pub static ENGLISH: AtomicBool = AtomicBool::new(true);
+
+pub fn agy_idle() -> bool {
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::*,
+    };
+    // SAFETY: the snapshot is owned until enumeration completes and dwSize describes the buffer.
+    unsafe {
+        let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if raw == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let _snapshot = OwnedHandle::from_raw_handle(raw);
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(raw, &mut entry) == 0 {
+            return false;
+        }
+        loop {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|v| *v == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if ["Antigravity.exe", "Antigravity IDE.exe", "agy.exe"]
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n))
+            {
+                return false;
+            }
+            if Process32NextW(raw, &mut entry) == 0 {
+                return GetLastError() == ERROR_NO_MORE_FILES;
+            }
+        }
+    }
+}
 const BUSY: &str = "Đang xử lý tài khoản. Hãy đợi thao tác trước hoàn tất.";
 const NOT_CLOSED: &str =
     "Ứng dụng vẫn đang chạy. Hãy lưu công việc, thoát hẳn ứng dụng rồi thử lại. Chưa chuyển tài khoản.";

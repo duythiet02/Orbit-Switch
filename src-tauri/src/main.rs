@@ -281,7 +281,8 @@ fn execute(
 
 #[tauri::command]
 fn launch() -> R<()> {
-    std::process::Command::new(folder("LOCALAPPDATA")?.join("Programs/Antigravity/Antigravity.exe"))
+    let exe = google::desktop_login::executable().ok_or("Không mở được Antigravity")?;
+    std::process::Command::new(exe)
         .spawn()
         .map(|_| ())
         .map_err(|_| "Không mở được Antigravity".into())
@@ -698,11 +699,17 @@ fn main() {
             export_bundle,
             import_bundle,
             diagnostics,
+            google::desktop_login::prepare_agy,
+            google::desktop_login::desktop_status,
             google::google_accounts,
+            tray::quota_status,
+            accounts::launch_project,
             google::google_login,
             google::chrome_profiles,
             google::open_chrome,
             accounts::app_accounts,
+            accounts::account_overview,
+            accounts::prepare_codex,
             accounts::app_account_login,
             accounts::codex_quota::codex_quota,
             accounts::provider_quota::provider_quota,

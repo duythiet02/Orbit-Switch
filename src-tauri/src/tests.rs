@@ -540,6 +540,16 @@ fn accounts_codex_capture_and_quick_switch() {
     let sw2 = accounts::app_accounts_at(&home, &dir, "codex", "switch", "bob@example.com", "", "")
         .unwrap();
     assert_eq!(sw2["active_label"], "bob@example.com");
+    let op=|action:&str,id:&str|accounts::app_accounts_at(&home,&dir,"codex",action,id,"","");
+    assert!(op("remove","bob@example.com").is_err());
+    let removed=op("remove","alice@example.com").unwrap();
+    assert_eq!(removed["trash"][0]["label"],"alice@example.com");
+    assert!(!removed.to_string().contains("tok-alice-secret"));
+    assert!(op("switch","alice@example.com").is_err());
+    let restored=op("restore","alice@example.com").unwrap();
+    assert_eq!(restored["trash"],json!([]));
+    assert!(op("restore","alice@example.com").is_err());
+    assert_eq!(restored["active_label"],"bob@example.com");
     assert_eq!(
         fs::read_to_string(home.join(".codex/auth.json")).unwrap(),
         auth_b

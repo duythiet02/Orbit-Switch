@@ -13,8 +13,14 @@ const INVALID: &str = "Không xác minh được Antigravity CLI. Orbit đã d�
 const DISK: &str =
     "Không lưu được Antigravity CLI. Kiểm tra quyền ghi và dung lượng trống rồi thử lại.";
 
-// Called with the account lock held, before any session changes.
+// Downloads are independent of the account lock. Concurrent callers reuse
+// the verified executable once it has been atomically published.
+static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(super) async fn ensure(progress: Option<&LoginChannel>) -> R<PathBuf> {
+    if let Ok(path) = cli() {
+        return Ok(path);
+    }
+    let _install = INSTALL.lock().await;
     if let Ok(path) = cli() {
         return Ok(path);
     }

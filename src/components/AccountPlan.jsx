@@ -25,6 +25,7 @@ export default function AccountPlan({
   busy,
   onChange,
   compact = false,
+  privacy = false,
 }) {
   const detected = card.detected_plan;
   const manual = card.manual_plan || "";
@@ -58,7 +59,7 @@ export default function AccountPlan({
         type="button"
         className={"planBadge " + (key || "unknown")}
         title={hint}
-        aria-label={[label, card.email, title, hint]
+        aria-label={[label, privacy ? "" : card.email, title, hint]
           .filter(Boolean)
           .join(" · ")}
         disabled={!!busy}
@@ -83,7 +84,7 @@ export default function AccountPlan({
         className={
           native && manual ? "planBadge " + manual.toLowerCase() : undefined
         }
-        aria-label={label + " · " + (card.email || card.label)}
+        aria-label={privacy ? label : label + " · " + (card.email || card.label)}
         disabled={!!busy}
         value={manual}
         onChange={(event) => onChange(event.target.value)}

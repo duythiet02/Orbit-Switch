@@ -22,15 +22,6 @@ export async function switchAccount(target, previousActive, onProgress) {
   }
   onProgress({ stage: "refresh" });
   let state = null;
-  try {
-    state = await invoke("google_accounts", {
-      op: "read",
-      email: "",
-      profile: "",
-    });
-  } catch (e) {
-    if (!error) error = String(e);
-  }
   let message = "";
   if (!error && actual) {
     if (
@@ -43,35 +34,32 @@ export async function switchAccount(target, previousActive, onProgress) {
         actual +
         ".";
     } else {
-      try {
-        state = await invoke("google_accounts", {
-          op: "link",
-          email: actual,
-          profile: target.profile,
-        });
-        message =
-          tr("Đã đăng nhập & lưu phiên cho") +
-          " " +
-          actual +
-          tr(". Các lần sau chỉ cần bấm Chuyển.");
-      } catch (e) {
-        error = String(e);
-      }
+      // google_login already persisted the verified email and Chrome profile.
+      message =
+        tr("Đã đăng nhập & lưu phiên cho") +
+        " " +
+        actual +
+        tr(". Các lần sau chỉ cần bấm Chuyển.");
     }
-    if (!error) {
-      try {
-        state = await invoke("google_accounts", {
-          op: "refresh",
-          email: actual,
-          profile: "",
-        });
-      } catch (e) {
-        error = String(e);
-        message = "";
-      }
+    try {
+      state = await invoke("google_accounts", {
+        op: "refresh",
+        email: actual,
+        profile: "",
+      });
+    } catch (e) {
+      error = String(e);
+      message = "";
     }
   } else if (!error) {
     error = tr("Chưa hoàn tất đăng nhập. Có thể thử lại qua Chrome.");
+  }
+  if (!state) {
+    try {
+      state = await invoke("google_accounts", { op: "read", email: "", profile: "" });
+    } catch (e) {
+      error = [error, String(e)].filter(Boolean).join(" ");
+    }
   }
   return { ok: !error, error, message, active: actual, state };
 }

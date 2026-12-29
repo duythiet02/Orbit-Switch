@@ -8,9 +8,26 @@ use toml_edit::{Array, Item, Table};
 pub fn buckets(v: &Value) -> Vec<Value> {
     let mut rows = vec![];
     let data = v.pointer("/command/data").unwrap_or(v);
-    let subscription = ["plan", "subscription_tier", "tier"]
-        .iter()
-        .find_map(|key| accounts::plan_name(data[*key].as_str()?));
+    let verified = [
+        "plan_tier",
+        "planTier",
+        "paidTier",
+        "paid_tier",
+        "currentTier",
+        "current_tier",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        let tier = &data[key];
+        [tier, &tier["name"], &tier["displayName"], &tier["id"]]
+            .into_iter()
+            .find_map(|v| accounts::plan_name(v.as_str()?))
+    });
+    let subscription = verified.or_else(|| {
+        ["plan", "subscription_tier", "tier"]
+            .iter()
+            .find_map(|key| accounts::plan_name(data[*key].as_str()?))
+    });
     if let Some(groups) = v
         .pointer("/command/data/groups")
         .or_else(|| v.get("groups"))
@@ -18,15 +35,19 @@ pub fn buckets(v: &Value) -> Vec<Value> {
     {
         for g in groups {
             for b in g["buckets"].as_array().into_iter().flatten() {
-                if let Some(n) = b["remaining_fraction"].as_f64() {
+                if let Some(n) = b["remaining_fraction"]
+                    .as_f64()
+                    .filter(|n| (0.0..=1.0).contains(n))
+                {
                     rows.push(json!({
                         "group": g["name"].as_str(),
                         "subscription": subscription,
+                        "verified_tier": verified,
                         "id": b["id"].as_str(),
-                        "fraction": n.clamp(0., 1.),
+                        "fraction": n,
                         "name": b["name"].as_str().or(b["id"].as_str()),
                         "window": b["window"].as_str(),
-                        "left": (100. * n.clamp(0., 1.)).round(),
+                        "left": (100. * n).round(),
                         "time": b["reset_time"].as_str(),
                     }));
                 }

@@ -42,6 +42,8 @@ pub struct AppAccount {
 pub struct AppAccountBook {
     #[serde(default)]
     pub apps: BTreeMap<String, Vec<AppAccount>>,
+    #[serde(default)]
+    trash: BTreeMap<String, Vec<(u64, AppAccount)>>,
 }
 
 fn unix_secs() -> u64 {
@@ -498,12 +500,47 @@ fn clear_local_auth_files(home: &Path, app: &str) {
 }
 
 fn read_book(dir: &Path) -> R<AppAccountBook> {
-    Ok(load::<AppAccountBook>(&dir.join("sessions.dat"))?.unwrap_or_default())
+    let mut book = load::<AppAccountBook>(&dir.join("sessions.dat"))?.unwrap_or_default();
+    let now = unix_secs();
+    for items in book.trash.values_mut() {
+        items.retain(|(until, _)| *until > now);
+    }
+    Ok(book)
+}
+
+fn session_guard(dir: &Path) -> R<fs::File> {
+    fs::create_dir_all(dir).map_err(|_| "Cannot open session directory.")?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("sessions.lock"))
+        .map_err(|_| "Cannot open session lock.")?;
+    fs2::FileExt::try_lock_exclusive(&file)
+        .map_err(|_| "Đang xử lý tài khoản. Hãy đợi thao tác trước hoàn tất.")?;
+    Ok(file)
 }
 
 fn save_book(dir: &Path, book: &AppAccountBook) -> R<()> {
     fs::create_dir_all(dir).map_err(|_| "Không tạo được thư mục Orbit")?;
     save(&dir.join("sessions.dat"), book)
+}
+
+#[test]
+fn session_lock_and_bin_are_isolated() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let guard = session_guard(dir).unwrap();
+    assert!(session_guard(dir).is_err());
+    drop(guard);
+    let _guard = session_guard(dir).unwrap();
+    let mut book = AppAccountBook::default();
+    book.trash.insert(
+        "open".into(),
+        vec![(unix_secs() - 1, AppAccount::default())],
+    );
+    save_book(dir, &book).unwrap();
+    assert!(read_book(dir).unwrap().trash["open"].is_empty());
 }
 
 fn sanitize_response(app: &str, home: &Path, book: &AppAccountBook, notice: &str) -> Value {
@@ -561,6 +598,9 @@ fn sanitize_response(app: &str, home: &Path, book: &AppAccountBook, notice: &str
         "active_id": active_id,
         "active_label": active_label,
         "list": list,
+        "trash": book.trash.get(app).into_iter().flatten()
+            .map(|(until,a)|json!({"id":a.id,"label":a.label,"until":until}))
+            .collect::<Vec<_>>(),
         "notice": notice,
     })
 }
@@ -610,9 +650,7 @@ fn preserve_live(
 
 fn switch_target<'a>(book: &'a AppAccountBook, app: &str, id: &str) -> R<&'a AppAccount> {
     if !supports_snapshot(app) {
-        return Err(
-            "Ứng dụng Desktop này quản lý phiên bên trong. Hãy dùng nút Mở Chrome.".into(),
-        );
+        return Err("Ứng dụng Desktop này quản lý phiên bên trong. Hãy dùng nút Mở Chrome.".into());
     }
     let key = slug_id(id);
     let target = book
@@ -743,8 +781,16 @@ pub fn app_accounts_at(
         }
         "switch" => {
             let target = switch_target(&book, app, id)?.clone();
+            let (previous, oauth) = capture_files(home, app)?;
             preserve_live(home, dir, app, &mut book, Some(&target.id))?;
-            restore_files(home, app, &target.files, &target.claude_oauth_account)?;
+            if let Err(error) =
+                restore_files(home, app, &target.files, &target.claude_oauth_account)
+            {
+                restore_files(home, app, &previous, &oauth).map_err(|_| {
+                    "Session rollback failed. Check your saved account before continuing."
+                })?;
+                return Err(error);
+            }
             notice = format!(
                 "Đã chuyển sang {} (đã tự động giữ lại phiên tài khoản cũ).",
                 target.label
@@ -752,9 +798,34 @@ pub fn app_accounts_at(
         }
         "remove" => {
             let key = slug_id(id);
-            if let Some(items) = book.apps.get_mut(app) {
-                items.retain(|a| a.id != key);
+            let (live, label, _) = detect_live(home, app);
+            if live && account_id(&book, app, &label) == key {
+                return Err("Cannot remove the active account.".into());
             }
+            let items = book.apps.get_mut(app).ok_or("Account not found.")?;
+            let index = items
+                .iter()
+                .position(|a| a.id == key)
+                .ok_or("Account not found.")?;
+            let removed = items.remove(index);
+            let bin = book.trash.entry(app.to_owned()).or_default();
+            if bin.iter().any(|(_, a)| a.id == key) {
+                return Err("A previous copy is still in the recycle bin.".into());
+            }
+            bin.push((unix_secs() + 7 * 86400, removed));
+            save_book(dir, &book)?;
+        }
+        "restore" => {
+            let items = book.apps.entry(app.to_owned()).or_default();
+            if items.iter().any(|a| a.id == id) {
+                return Err("Account already exists. Restore would overwrite it.".into());
+            }
+            let bin = book.trash.get_mut(app).ok_or("Backup expired.")?;
+            let index = bin
+                .iter()
+                .position(|(_, a)| a.id == id)
+                .ok_or("Backup expired.")?;
+            items.push(bin.remove(index).1);
             save_book(dir, &book)?;
         }
         _ => return Err("Thao tác tài khoản không hợp lệ.".into()),
@@ -773,6 +844,60 @@ fn find_in_path(names: &[&str]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[tauri::command]
+pub async fn launch_project(path: String) -> R<()> {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::process::CommandExt;
+    if !matches!(Path::new(&path).components().next(), Some(std::path::Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::Disk(_)))
+        || !Path::new(&path).is_absolute()
+    {
+        return Err("Choose an absolute local project folder.".into());
+    }
+    let project = fs::canonicalize(&path).map_err(|_| "Project folder not found.")?;
+    if !project.is_dir()
+        || !matches!(project.components().next(), Some(std::path::Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)))
+    {
+        return Err("Choose a local folder.".into());
+    }
+    let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
+    let exe = match find_cli("codex")
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+    {
+        Some(exe) => exe,
+        None => {
+            let file = codex_install::path(&dir);
+            if !tokio::task::spawn_blocking(move || codex_install::verified(&file))
+                .await
+                .map_err(|_| "CLI verification failed.")??
+            {
+                return Err("Install the official Codex executable first.".into());
+            }
+            codex_install::path(&dir)
+        }
+    };
+    let id = Sha256::digest(project.as_os_str().as_encoded_bytes());
+    let home = dir.join("projects").join(format!("{id:x}"));
+    fs::create_dir_all(&home).map_err(|_| "Cannot create project profile.")?;
+    let mut cmd = std::process::Command::new(exe);
+    for key in [
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "OPENAI_BASE_URL",
+        "CODEX_ACCESS_TOKEN",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.current_dir(project)
+        .env("CODEX_HOME", home)
+        .args(["-c", "cli_auth_credentials_store=\"file\""])
+        .creation_flags(0x10)
+        .spawn()
+        .map_err(|_| "Unable to start Codex.")?;
+    Ok(())
 }
 
 pub fn find_cli(app: &str) -> Option<PathBuf> {
@@ -971,6 +1096,31 @@ async fn run_auto_callback_cli(exe: &Path, home: &Path, app: &str, profile: &str
 }
 
 #[tauri::command]
+pub async fn prepare_codex() -> R<()> {
+    if find_cli("codex").is_some() {
+        return Ok(());
+    }
+    let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
+    codex_install::install(&dir).await.map(|_| ())
+}
+
+#[tauri::command]
+pub async fn account_overview() -> R<Value> {
+    let home = folder("USERPROFILE")?;
+    let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
+    tauri::async_runtime::spawn_blocking(move || {
+        let book = read_book(&dir)?;
+        let mut response = json!({});
+        for app in ["codex", "claude_code", "claude", "gemini_cli", "open"] {
+            response[app] = sanitize_response(app, &home, &book, "");
+        }
+        Ok(response)
+    })
+    .await
+    .map_err(|_| "Cannot load dashboard.")?
+}
+
+#[tauri::command]
 pub async fn app_accounts(
     window: tauri::Window,
     app: String,
@@ -984,6 +1134,7 @@ pub async fn app_accounts(
     if !profile.is_empty() && matches!(op.as_str(), "save_card" | "capture") {
         google::check_profile(&profile)?;
     }
+    let _guard = session_guard(&dir)?;
     let action = async { app_accounts_at(&home, &dir, &app, &op, &id, &label, &profile) };
     if op == "switch" {
         switch_target(&read_book(&dir)?, &app, &id)?;
@@ -995,6 +1146,12 @@ pub async fn app_accounts(
 
 #[tauri::command]
 pub fn open_app_chrome(app: String, profile: String) -> R<()> {
+    if !matches!(
+        app.as_str(),
+        "codex" | "claude" | "claude_code" | "gemini_cli" | "open" | "agy"
+    ) {
+        return Err("Ứng dụng không hợp lệ.".into());
+    }
     google::browse(&profile, login_web_url(&app))
 }
 
@@ -1037,11 +1194,23 @@ pub async fn app_account_login(
 ) -> R<Value> {
     google::check_profile(&profile)?;
     google::chrome()?;
+    let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
+    let codex = if app == "codex" && find_cli(&app).is_none() {
+        Some(codex_install::install(&dir).await?)
+    } else {
+        None
+    };
+    let _guard = session_guard(&dir)?;
     let provider = app.clone();
-    desktop::change(window, &provider, login_account(app, profile, label)).await
+    desktop::change(window, &provider, login_account(app, profile, label, codex)).await
 }
 
-async fn login_account(app: String, profile: String, label: String) -> R<Value> {
+async fn login_account(
+    app: String,
+    profile: String,
+    label: String,
+    prepared: Option<PathBuf>,
+) -> R<Value> {
     if !supports_snapshot(&app) && app != "claude" {
         return Err("Ứng dụng không hợp lệ.".into());
     }
@@ -1051,7 +1220,7 @@ async fn login_account(app: String, profile: String, label: String) -> R<Value> 
     let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
 
     // Other providers keep their existing browser fallback.
-    let cli = find_cli(&app);
+    let cli = prepared.or_else(|| find_cli(&app));
     if app == "codex" {
         let exe = match cli {
             Some(path) => path,

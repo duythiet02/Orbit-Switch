@@ -13,6 +13,10 @@ use tokio::io::{AsyncBufReadExt, BufReader as AsyncBufReader};
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 struct Card {
+    #[serde(default)]
+    group: String,
+    #[serde(default)]
+    previous: Option<(u64, Vec<Value>)>,
     email: String,
     #[serde(default)]
     manual_plan: String,
@@ -40,9 +44,25 @@ struct Card {
 #[derive(Serialize, Deserialize, Clone, Default)]
 struct Book {
     #[serde(default)]
+    trash: BTreeMap<String, (u64, Card, Option<AgySnapshot>)>,
+    #[serde(default)]
+    history: Vec<Value>,
+    #[serde(default)]
     active: String,
     #[serde(default)]
     list: Vec<Card>,
+}
+impl Book {
+    fn record(&mut self, event: &str, email: &str) {
+        self.history
+            .insert(0, json!({"event":event,"email":email,"at":unix_secs()}));
+        self.history.truncate(50);
+    }
+
+    fn expire(&mut self, now: u64) {
+        self.trash
+            .retain(|_, (at, _, _)| now.saturating_sub(*at) < 7 * 86400);
+    }
 }
 #[derive(Serialize, Deserialize, Clone, Default)]
 struct AgySnapshot {
@@ -169,6 +189,9 @@ fn enriched_list(book: &Book, vault: &AgySessionVault) -> Vec<Value> {
             let snap = vault.entries.get(&card.email.to_ascii_lowercase());
             json!({
                 "email": card.email,
+                "group": card.group,
+                "previous": card.previous,
+                "profile_ok": !card.profile.is_empty() && check_profile(&card.profile).is_ok(),
                 "profile": card.profile,
                 "display_name":entry.map(|e|&e.gaia_name),
                 "profile_name":entry.map(|e|&e.name),
@@ -187,6 +210,7 @@ fn enriched_list(book: &Book, vault: &AgySessionVault) -> Vec<Value> {
 }
 
 mod cli_install;
+pub(crate) mod desktop_login;
 
 pub fn cli() -> R<PathBuf> {
     let local = folder("LOCALAPPDATA")?;
@@ -463,12 +487,35 @@ fn update_quota(
     if before.is_empty() || before != after {
         return Err("Tài khoản vừa thay đổi. Đã bỏ kết quả để tránh gán nhầm.".into());
     }
+    if rows.is_empty() {
+        return Err("Không có hạn mức dạng phần trăm trong phản hồi CLI.".into());
+    }
+    let verified = rows
+        .iter()
+        .find_map(|row| google_plan::normalize(row["verified_tier"].as_str()?));
     for other in list.iter_mut().filter(|c| c.email != before) {
         other.anchor = None
     }
     let x = card(list, before);
+    if x.at > 0
+        && unix_secs().saturating_sub(x.at) >= 60
+        && !x.rows.is_empty()
+        && x.rows
+            .iter()
+            .zip(&rows)
+            .any(|(a, b)| a["fraction"] != b["fraction"] || a["time"] != b["time"])
+    {
+        x.previous = Some((x.at, x.rows.clone()));
+    }
     x.at = unix_secs();
     x.rows = rows;
+    if let Some(tier) = verified {
+        x.plan_tier = tier.into();
+        x.plan_checked_at = x.at;
+        if !x.plan_locked {
+            x.plan = tier.to_ascii_lowercase();
+        }
+    }
     if !x.plan_locked && google_plan::normalize(&x.plan_tier).is_none() {
         google_plan::infer(x, cost);
         if let Some(tier) = x
@@ -486,12 +533,22 @@ fn update_quota(
 
 async fn refresh_usage(list: &mut Vec<Card>, exe: &Path, home: &Path, email: &str) -> R<()> {
     let rows = tools::quota(exe, home).await?;
-    let home = home.to_owned();
-    let cost = tokio::task::spawn_blocking(move || google_plan::estimate_local_gemini_cost(&home))
-        .await
-        .map_err(|_| "Không đọc được bộ đếm token.")?;
+    let needs_estimate = !rows.iter().any(|r| r["subscription"].is_string())
+        && !list
+            .iter()
+            .any(|c| c.email == email && (c.plan_locked || !c.plan_tier.is_empty()));
+    let cost = if needs_estimate {
+        let home = home.to_owned();
+        Some(
+            tokio::task::spawn_blocking(move || google_plan::estimate_local_gemini_cost(&home))
+                .await
+                .map_err(|_| "Không đọc được bộ đếm token.")?,
+        )
+    } else {
+        None
+    };
     let after = status(exe).await?;
-    update_quota(list, email, &after, rows, Some(cost))
+    update_quota(list, email, &after, rows, cost)
 }
 
 // The status line authenticates its own email. Recheck the CLI after the
@@ -545,6 +602,7 @@ fn data_dir() -> R<PathBuf> {
 
 fn read_book(dir: &Path) -> R<Book> {
     let mut book = load_book(dir)?;
+    book.expire(unix_secs());
     for c in &mut book.list {
         if c.plan.is_empty() {
             if let Some(manual) = google_plan::normalize(&c.manual_plan) {
@@ -584,7 +642,49 @@ fn load_book(dir: &Path) -> R<Book> {
 }
 
 fn save_book(dir: &Path, book: &Book) -> R<()> {
-    save(&dir.join("google.dat"), book)
+    save(&dir.join("google.dat"), book)?;
+    // Keep a separate encrypted index. Never duplicate recycled session secrets.
+    let mut index = book.clone();
+    index.trash.clear();
+    save(&dir.join("google-index.backup"), &index)
+        .map_err(|_| "Account changes saved, but the recovery index could not be updated.".into())
+}
+
+const RECOVERY_AVAILABLE: &str = "Không đọc được danh sách Google. Có bản sao mã hóa.";
+
+fn open_index(dir: &Path, repair: bool) -> R<Book> {
+    match read_book(dir) {
+        Ok(book) => Ok(book),
+        Err(error) => {
+            let Some(mut backup) = load::<Book>(&dir.join("google-index.backup"))
+                .ok()
+                .flatten()
+            else {
+                return Err(error);
+            };
+            let path = dir.join("google.dat");
+            if !path.is_file() {
+                return Err(error);
+            }
+            if !repair {
+                return Err(RECOVERY_AVAILABLE.into());
+            }
+            let original = fs::read(&path).map_err(|_| error)?;
+            let mut file = tempfile::Builder::new()
+                .prefix("google-damaged-")
+                .suffix(".dat")
+                .tempfile_in(dir)
+                .map_err(|_| "Cannot preserve the original index.")?;
+            file.write_all(&original)
+                .and_then(|_| file.as_file().sync_all())
+                .map_err(|_| "Cannot preserve the original index.")?;
+            file.keep()
+                .map_err(|_| "Cannot preserve the original index.")?;
+            backup.trash.clear();
+            save(&path, &backup)?;
+            read_book(dir)
+        }
+    }
 }
 
 fn order_book(book: &mut Book) {
@@ -643,20 +743,31 @@ fn switch_target<'a>(vault: &'a AgySessionVault, email: &str) -> R<&'a AgySnapsh
 #[tauri::command]
 pub async fn google_accounts(
     window: tauri::Window,
+    expected: Option<String>,
     op: String,
     email: String,
     profile: String,
     subscription: Option<String>,
 ) -> R<Value> {
-    let switching = op == "quick_switch";
+    let background = op == "background_switch";
+    let switching = op == "quick_switch" || background;
+    if background && (!expected.as_ref().is_some_and(|e| email_ok(e)) || !desktop::agy_idle()) {
+        return Err("Đã hoãn chuyển nền vì Antigravity hoặc CLI đang chạy.".into());
+    }
     if switching {
         switch_target(
             &read_agy_vault(&data_dir()?)?,
             &email.trim().to_ascii_lowercase(),
         )?;
+        cli_install::ensure(None).await?;
     }
-    let action = accounts_action(op, email, profile, subscription);
-    if switching {
+    let action = accounts_action(op, email, profile, subscription, expected);
+    if background {
+        let _lock = updates::APP_CHANGE
+            .try_lock()
+            .map_err(|_| "Đang xử lý tài khoản. Hãy đợi thao tác trước hoàn tất.")?;
+        action.await
+    } else if switching {
         desktop::change(window, "agy", action).await
     } else {
         action.await
@@ -668,18 +779,30 @@ async fn accounts_action(
     email: String,
     profile: String,
     subscription: Option<String>,
+    expected: Option<String>,
 ) -> R<Value> {
     let _guard = guard()?;
     let dir = data_dir()?;
     let home = folder("USERPROFILE")?;
-    let mut book = read_book(&dir)?;
+    let mut book = open_index(&dir, op == "repair")?;
     let email = email.trim().to_ascii_lowercase();
+    if !email.is_empty()
+        && matches!(
+            op.as_str(),
+            "quick_switch" | "background_switch" | "remove" | "group"
+        )
+        && book
+            .list
+            .iter()
+            .filter(|c| c.email.trim().eq_ignore_ascii_case(&email))
+            .count()
+            > 1
+    {
+        return Err("Duplicate account. Check the account index before modifying it.".into());
+    }
     let mut notice = String::new();
-    let executable = if op == "quick_switch" && email_ok(&email) {
-        Ok(cli_install::ensure(None).await?)
-    } else {
-        cli()
-    };
+    let executable = cli();
+    let desktop_found = desktop_login::executable().is_some();
     let cli_found = executable.is_ok();
     let live = match executable {
         Ok(p) => match status(&p).await {
@@ -689,10 +812,7 @@ async fn accounts_action(
                 None
             }
         },
-        Err(e) => {
-            notice = e;
-            None
-        }
+        Err(_) => None,
     };
     if let Some(active) = &live {
         activate(&mut book, active);
@@ -705,7 +825,39 @@ async fn accounts_action(
     }
     let mut active = live.clone().unwrap_or_default();
     match op.as_str() {
-        "read" => {}
+        "read" | "repair" => {}
+        "overview" => {
+            // A dashboard query may update quota readings, never capture or replace a session.
+            if !active.is_empty() {
+                if let Err(reason) = refresh_usage(&mut book.list, &cli()?, &home, &active).await {
+                    notice = reason;
+                }
+            }
+        }
+        "group" => {
+            let group = profile.trim();
+            if group.chars().count() > 32 || group.chars().any(char::is_control) {
+                return Err("Invalid group name.".into());
+            }
+            book.list
+                .iter_mut()
+                .find(|c| c.email == email)
+                .ok_or("Account not found.")?
+                .group = group.into();
+        }
+        "restore" => {
+            if book.list.iter().any(|c| c.email == email) {
+                return Err("Account already exists. Restore would overwrite it.".into());
+            }
+            let (_, saved, snap) = book.trash.remove(&email).ok_or("Backup expired.")?;
+            if let Some(snap) = snap {
+                let mut vault = read_agy_vault(&dir)?;
+                vault.entries.entry(email.clone()).or_insert(snap);
+                save_agy_vault(&dir, &vault)?;
+            }
+            book.list.push(saved);
+            book.record("restore", &email);
+        }
         "set_plan" => {
             set_manual_plan(
                 &mut book,
@@ -734,13 +886,52 @@ async fn accounts_action(
             vault.entries.insert(active.clone(), snap);
             save_agy_vault(&dir, &vault)?;
         }
-        "quick_switch" => {
+        "quick_switch" | "background_switch" => {
+            if live.is_none() || expected.as_ref().is_some_and(|value| value != &active) {
+                return Err("Trạng thái đăng nhập đã thay đổi. Hãy tải lại.".into());
+            }
             if !email_ok(&email) {
                 return Err("Email không hợp lệ.".into());
             }
             let exe = cli()?;
             let mut vault = read_agy_vault(&dir)?;
+            if !book.list.iter().any(|c| c.email == email) {
+                return Err("Account not found.".into());
+            }
             let target_snap = switch_target(&vault, &email)?.clone();
+            if op == "background_switch" {
+                let source = book
+                    .list
+                    .iter()
+                    .find(|c| c.email == active)
+                    .ok_or("Unknown account.")?;
+                let target = book
+                    .list
+                    .iter()
+                    .find(|c| c.email == email)
+                    .ok_or("Unknown account.")?;
+                let now = unix_secs();
+                if active == email
+                    || source.group != target.group
+                    || source.rows.is_empty()
+                    || target.rows.is_empty()
+                    || !(source.at <= now
+                        && now - source.at <= 60
+                        && target.at <= now
+                        && now - target.at <= 3600)
+                    || book.history.iter().any(|event| {
+                        matches!(
+                            event["event"].as_str(),
+                            Some("switch" | "pending" | "failed" | "expired")
+                        ) && now.saturating_sub(event["at"].as_u64().unwrap_or_default()) < 900
+                    })
+                {
+                    return Err("Trạng thái đăng nhập đã thay đổi. Hãy tải lại.".into());
+                }
+                if !desktop::agy_idle() {
+                    return Err("Đã hoãn chuyển nền vì Antigravity hoặc CLI đang chạy.".into());
+                }
+            }
             // Save the outgoing account before changing the credential slot.
             let prev_snap = capture_live_snapshot(&home);
             if !active.is_empty() {
@@ -748,27 +939,51 @@ async fn accounts_action(
                 vault.entries.insert(active.clone(), ps.clone());
                 save_agy_vault(&dir, &vault)?;
             }
-            restore_live_snapshot(&home, &target_snap)?;
+            book.record("pending", &email);
+            save_book(&dir, &book)?;
+            if let Err(error) = restore_live_snapshot(&home, &target_snap) {
+                book.history[0]["event"] = json!("failed");
+                if let Some(previous) = &prev_snap {
+                    restore_live_snapshot(&home, previous)?;
+                } else {
+                    clear_local_slot(&home);
+                }
+                save_book(&dir, &book)?;
+                return Err(error);
+            }
             restart_agy_server_best_effort(&exe).await;
             let verified = status(&exe).await.unwrap_or_default();
             if !verified.eq_ignore_ascii_case(&email) {
                 if let Some(ps) = &prev_snap {
                     restore_live_snapshot(&home, ps)?;
                     restart_agy_server_best_effort(&exe).await;
+                } else {
+                    clear_local_slot(&home);
+                    restart_agy_server_best_effort(&exe).await;
                 }
+                book.history[0]["event"] = json!("expired");
+                save_book(&dir, &book)?;
                 return Err(
                     "Phiên đã lưu của tài khoản này đã hết hạn hoặc bị thu hồi. Hãy bấm đăng nhập lại qua Chrome."
                         .into(),
                 );
             }
             active = verified.clone();
+            book.history[0]["event"] = json!("switch");
             activate(&mut book, &verified);
             card(&mut book.list, &verified);
-            capture_plan_tier(&mut book.list, &exe, &verified).await;
-            if refresh_usage(&mut book.list, &exe, &home, &verified)
-                .await
-                .is_err()
+            let quota = refresh_usage(&mut book.list, &exe, &home, &verified).await;
+            if quota.is_err()
+                || !card(&mut book.list, &verified).rows.iter().any(|r| {
+                    r["verified_tier"]
+                        .as_str()
+                        .and_then(google_plan::normalize)
+                        .is_some()
+                })
             {
+                capture_plan_tier(&mut book.list, &exe, &verified).await;
+            }
+            if quota.is_err() {
                 notice = format!(
                     "Đã chuyển sang {verified} (giữ nguyên phiên cũ). Chưa đọc được hạn mức mới."
                 );
@@ -778,11 +993,20 @@ async fn accounts_action(
             if email == active || email == book.active {
                 return Err("Không thể gỡ tài khoản CLI hiện tại".into());
             }
-            book.list.retain(|x| x.email != email);
             let mut vault = read_agy_vault(&dir)?;
-            if vault.entries.remove(&email).is_some() {
-                save_agy_vault(&dir, &vault)?;
-            }
+            let index = book
+                .list
+                .iter()
+                .position(|x| x.email == email)
+                .ok_or("Account not found.")?;
+            let removed = book.list.remove(index);
+            book.trash.insert(
+                email.clone(),
+                (unix_secs(), removed, vault.entries.remove(&email)),
+            );
+            book.record("remove", &email);
+            save_book(&dir, &book)?;
+            save_agy_vault(&dir, &vault)?;
         }
         "refresh" => {
             if email != active || email.is_empty() {
@@ -804,9 +1028,13 @@ async fn accounts_action(
     let vault = read_agy_vault(&dir)?;
     Ok(json!({
         "list": enriched_list(&book, &vault),
+        "history": book.history,
+        "trash": book.trash.iter().map(|(email,(at,_,_))| json!({"email":email,"until":at+7*86400})).collect::<Vec<_>>(),
         "active": active,
         "notice": notice,
         "cli_found": cli_found,
+        "desktop_found": desktop_found,
+        "desktop_hint": if desktop_found && active.is_empty() { desktop_login::hint() } else { None },
     }))
 }
 
@@ -888,8 +1116,15 @@ async fn run_agy_auto_callback(
     profile: &str,
     progress: Option<&LoginChannel>,
 ) -> R<()> {
+    // Isolate temporary login files while retaining the CLI's official callback and session store.
+    let workspace = tempfile::Builder::new()
+        .prefix("orbit-login-")
+        .tempdir()
+        .map_err(|_| "Không tạo được thư mục tạm để đăng nhập.")?;
     let mut child = tokio::process::Command::from(login_command(exe))
         .current_dir(home)
+        .env("TEMP", workspace.path())
+        .env("TMP", workspace.path())
         .creation_flags(0x08000000)
         .kill_on_drop(true)
         .spawn()
@@ -950,6 +1185,8 @@ pub async fn google_login(
     if !confirmed {
         return Err("Trạng thái đăng nhập đã thay đổi. Hãy tải lại.".into());
     }
+    cli_install::ensure(Some(&progress)).await?;
+    check_profile(&profile)?;
     desktop::change(window, "agy", login(profile, expected, progress)).await
 }
 
@@ -957,11 +1194,11 @@ async fn login(profile: String, expected: String, progress: LoginChannel) -> R<S
     let _guard = guard()?;
     check_profile(&profile)?;
     let progress = Some(&progress);
-    let exe = cli_install::ensure(progress).await?;
+    let exe = cli()?;
     report(progress, "checking", None);
     let home = folder("USERPROFILE")?;
     let active = status(&exe).await?;
-    if !expected.is_empty() && active != expected {
+    if active != expected {
         return Err("Trạng thái đăng nhập đã thay đổi. Hãy tải lại.".into());
     }
     let dir = data_dir()?;
@@ -999,12 +1236,101 @@ async fn login(profile: String, expected: String, progress: LoginChannel) -> R<S
     }
 
     activate(&mut book, &account);
+    book.record("login", &account);
     card(&mut book.list, &account).profile = profile;
     capture_plan_tier(&mut book.list, &exe, &account).await;
     order_book(&mut book);
     save_book(&dir, &book)?;
     auto_capture_live(&dir, &home, &account)?;
     Ok(account)
+}
+
+#[test]
+fn recovery_requires_consent_and_preserves_damaged_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::default();
+    card(&mut book.list, "sample@example.com");
+    save_book(dir.path(), &book).unwrap();
+    let path = dir.path().join("google.dat");
+    fs::write(&path, b"damaged").unwrap();
+    assert_eq!(
+        open_index(dir.path(), false).err().as_deref(),
+        Some(RECOVERY_AVAILABLE)
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"damaged");
+    assert_eq!(
+        open_index(dir.path(), true).unwrap().list[0].email,
+        "sample@example.com"
+    );
+    assert!(fs::read_dir(dir.path()).unwrap().flatten().any(|e| e
+        .file_name()
+        .to_string_lossy()
+        .starts_with("google-damaged-")
+        && fs::read(e.path()).unwrap() == b"damaged"));
+}
+
+#[test]
+fn recycle_history_and_expiry_are_private_and_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::default();
+    let email = "removed@example.com";
+    let now = unix_secs();
+    let mut row = card(&mut book.list, email).clone();
+    row.group = "project".into();
+    book.list.clear();
+    book.trash.insert(
+        email.into(),
+        (
+            now,
+            row,
+            Some(AgySnapshot {
+                unified_session: Some(b"private-test-data".to_vec()),
+                ..Default::default()
+            }),
+        ),
+    );
+    for _ in 0..55 {
+        book.record("remove", email);
+    }
+    save_book(dir.path(), &book).unwrap();
+    let raw = fs::read(dir.path().join("google.dat")).unwrap();
+    assert!(!raw.windows(email.len()).any(|w| w == email.as_bytes()));
+    let mut loaded = read_book(dir.path()).unwrap();
+    assert_eq!(loaded.history.len(), 50);
+    assert_eq!(loaded.trash[email].1.group, "project");
+    assert_eq!(
+        loaded.trash[email]
+            .2
+            .as_ref()
+            .unwrap()
+            .unified_session
+            .as_deref(),
+        Some(b"private-test-data".as_slice())
+    );
+    loaded.expire(now + 7 * 86400);
+    assert!(loaded.trash.is_empty());
+}
+
+#[test]
+fn verified_usage_is_bound_to_the_account_and_survives_failed_refresh() {
+    let mut list = Vec::new();
+    let email = "test@example.com";
+    let rows = tools::buckets(&json!({
+        "paidTier": {"name":"Google AI Ultra"}, "currentTier":"Free",
+        "groups":[{"buckets":[{"remaining_fraction":0.37}]}]
+    }));
+    update_quota(&mut list, email, email, rows, None).unwrap();
+    assert_eq!(known_plan(&list[0]), Some("Ultra"));
+    let bad = tools::buckets(&json!({"groups":[{"buckets":[{"remaining_fraction":-1}]}]}));
+    assert!(update_quota(&mut list, email, email, bad, None).is_err());
+    assert_eq!(list[0].rows[0]["left"], 37.0);
+    let rows = tools::buckets(
+        &json!({"plan_tier":"Pro","groups":[{"buckets":[{"remaining_fraction":1}]}]}),
+    );
+    assert!(update_quota(&mut list, email, "other@example.com", rows.clone(), None).is_err());
+    assert_eq!(known_plan(&list[0]), Some("Ultra"));
+    update_quota(&mut list, email, email, rows, None).unwrap();
+    assert_eq!(known_plan(&list[0]), Some("Pro"));
 }
 
 #[test]
@@ -1085,6 +1411,7 @@ fn book_migration() {
     let mut book = Book {
         active: "new@example.com".into(),
         list: migrated.list.clone(),
+        ..Default::default()
     };
     card(&mut book.list, "new@example.com");
     book.list.push(Card {

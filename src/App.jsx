@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import {
   ChartColumn,
+  LayoutDashboard,
   ChevronRight,
   Coffee,
   ExternalLink,
@@ -27,6 +28,7 @@ import AppView from "./views/AppView.jsx";
 import RouterView from "./views/RouterView.jsx";
 import WorkspaceToolsView from "./views/WorkspaceToolsView.jsx";
 import UsageView from "./views/UsageView.jsx";
+import QuotaDashboard from "./views/QuotaDashboard.jsx";
 import SettingsView from "./views/SettingsView.jsx";
 import { UpdateNotice, useUpdates } from "./components/UpdateNotice.jsx";
 import { version } from "../package.json";
@@ -43,6 +45,12 @@ export default function App() {
   const [appModes, setAppModes] = useState({});
   const [routerStatus, setRouterStatus] = useState(null);
   const [google, setGoogle] = useState(null);
+  const [quotaRequest, requestQuota] = useState(0);
+  const [privacy, setPrivacy] = useState(localStorage.orbitPrivacy === "yes");
+  const togglePrivacy = () => {
+    localStorage.orbitPrivacy = privacy ? "no" : "yes";
+    setPrivacy(!privacy);
+  };
   const googleProfile = google?.list?.find(
     (card) => card.email === google.active,
   );
@@ -153,11 +161,15 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e) => {
+      if (e.ctrlKey && e.shiftKey && !e.repeat && !busy && !modal) {
+        if (e.code === "KeyK") { e.preventDefault(); goAccounts(); }
+        if (e.code === "KeyH") { e.preventDefault(); togglePrivacy(); }
+      }
       if (e.key === "Escape" && !busy && modal) closeModal();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [busy, modal, formDirty]);
+  }, [busy, modal, formDirty, privacy]);
 
   function goAccounts() {
     if (busy) return;
@@ -268,7 +280,7 @@ export default function App() {
   const targetProfile = data?.profiles?.find((p) => p.id === modal?.id);
 
   const pageTitle =
-    section === "router"
+    section === "overview" ? tr("Tổng quan hạn mức") : section === "router"
       ? tr("Bộ định tuyến cục bộ")
       : section === "tools"
         ? "MCP, Skills & Prompts"
@@ -282,13 +294,17 @@ export default function App() {
     section === "app" ? tr("Ứng dụng") : tr("Định tuyến & Hệ sinh thái");
 
   return (
-    <div className="layout">
+    <div className={"layout" + (privacy ? " privateOrbit" : "")}>
       <aside>
         <div className="brand">
           <img src="/orbit.svg" width="34" height="34" alt="" />
           <span className="neonText">Orbit Switch</span>
         </div>
 
+        <button className={"navItem"+(section==="overview"?" selected":"")}
+          disabled={busy||!!modal} onClick={()=>{setError("");setNote("");setSection("overview");}}>
+          <LayoutDashboard/>{tr("Tổng quan")}
+        </button>
         <h5>{tr("ỨNG DỤNG")}</h5>
         {APP_ORDER.map((id) => {
           const item = APPS[id];
@@ -422,7 +438,7 @@ export default function App() {
             disabled={busy || !!modal}
             onClick={goAccounts}
           >
-            <span className="googleAvatar profilePhoto">
+            {privacy ? <Users /> : <><span className="googleAvatar profilePhoto">
               {google?.active ? google.active[0].toUpperCase() : <Users />}
               {googleProfile?.avatar && (
                 <img src={googleProfile.avatar} alt="" />
@@ -447,6 +463,8 @@ export default function App() {
                   : tr("Antigravity · Tài khoản")}
               </small>
             </span>
+            </>}
+            {privacy && <span>Orbit · {tr("Ẩn danh tính")}</span>}
             <ChevronRight className="profileArrow" aria-hidden="true" />
           </button>
         </div>
@@ -553,16 +571,21 @@ export default function App() {
               }
             >
               <AccountsPanel
+                quotaRequest={quotaRequest}
+                privacy={privacy}
+                togglePrivacy={togglePrivacy}
+                blocked={!!modal || busy}
                 onState={setGoogle}
                 focus={focusAccounts}
                 hidden={section !== "app" || appId !== "agy"}
                 agyExternalGateway={
-                  appId === "agy" && data?.state?.official === false
+                  appId === "agy" ? data?.state?.official === false : appModes.agy !== "official"
                 }
                 onResetOfficial={() => preview("official", "agy", data)}
               />
               {section === "app" && appId !== "agy" && (
                 <AppAccountsPanel
+                  privacy={privacy}
                   key={appId}
                   appId={appId}
                   onMessage={(msg) => setNote(msg)}
@@ -571,6 +594,9 @@ export default function App() {
             </AppView>
           </div>
 
+          {section === "overview" && <QuotaDashboard google={google} privacy={privacy}
+            togglePrivacy={togglePrivacy} refreshGoogle={()=>requestQuota(n=>n+1)}
+            open={id=>{setSection("app");setAppId(id);setError("");setNote("");}}/>}
           {section === "router" && (
             <RouterView
               profiles={data?.profiles || []}

@@ -524,6 +524,15 @@ export default function RouterView({
               />
             </label>
             <label>
+              {tr("Điều phối")}
+              <select value={cfg.scheduling || "ordered"} onChange={e => updateCfg({ scheduling: e.target.value })}>
+                <option value="ordered">{tr("Theo thứ tự")}</option>
+                <option value="balanced">{tr("Luân phiên")}</option>
+                <option value="sticky">{tr("Theo phiên")} · X-Orbit-Session</option>
+                <option value="fastest">{tr("Độ trễ thấp")}</option>
+              </select>
+            </label>
+            <label>
               {tr("Thử lại lỗi tạm")}
               <input
                 type="number"

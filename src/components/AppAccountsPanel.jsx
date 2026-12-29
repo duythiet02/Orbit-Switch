@@ -79,7 +79,7 @@ function AccountQuota({ app, card, reportError }) {
   );
 }
 
-function QuotaDisplay({ result, desktop = false }) {
+export function QuotaDisplay({ result, desktop = false }) {
   const { windows = [], credits, observed, notes = [], error } = result || {};
   const balance = credits?.unlimited ? tr("Không giới hạn") : credits?.balance;
   return (
@@ -249,7 +249,7 @@ function ClaudeSync({ reportError }) {
     </div>
   );
 }
-export default function AppAccountsPanel({ appId, onMessage }) {
+export default function AppAccountsPanel({ appId, onMessage, privacy }) {
   const [data, setData] = useState(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -257,6 +257,7 @@ export default function AppAccountsPanel({ appId, onMessage }) {
   const [profiles, setProfiles] = useState([]);
   const [edit, setEdit] = useState(null);
   const [confirmRemove, setConfirmRemove] = useState(null);
+  const [preparing, setPreparing] = useState(false);
 
   const info = APPS[appId];
 
@@ -397,12 +398,12 @@ export default function AppAccountsPanel({ appId, onMessage }) {
             </h2>
             <span
               className={"googleNow" + (data?.has_live ? "" : " off")}
-              title={data?.active_label || tr("Chưa có phiên đăng nhập")}
+              title={privacy ? "" : data?.active_label || tr("Chưa có phiên đăng nhập")}
             >
               {data?.has_live ? (
                 <>
                   <span className="dot" />
-                  <Check /> {data.active_label}
+                  <Check /> {privacy ? "••••••" : data.active_label}
                 </>
               ) : (
                 tr("Chưa có phiên")
@@ -462,6 +463,19 @@ export default function AppAccountsPanel({ appId, onMessage }) {
         </>
       )}
       {appId === "claude_code" && <ClaudeSync reportError={setError} />}
+      {appId === "codex" && data?.cli_found === false && (
+        <div className="toolsRow">
+          <button disabled={!!busy || preparing} onClick={async()=>{
+            setPreparing(true);
+            setError("");
+            try {
+              await invoke("prepare_codex");
+              setData(old=>({...old,cli_found:true}));
+            } catch(e) {setError(String(e));}
+            finally {setPreparing(false);}
+          }}>{tr(preparing?"Đang chuẩn bị Codex CLI…":"Chuẩn bị trước Codex CLI (393 MB)")}</button>
+        </div>
+      )}
       {busy && (
         <p role="status" className="googleStatus">
           {busy}
@@ -469,6 +483,17 @@ export default function AppAccountsPanel({ appId, onMessage }) {
       )}
       {error && <div className="warn">{tr(error)}</div>}
       {notice && <p className="googleNote">{tr(notice)}</p>}
+      {!!data?.trash?.length && !edit && !confirmRemove && !privacy && (
+        <details className="accountTools">
+          <summary>{tr("Thùng rác · 7 ngày")} ({data.trash.length})</summary>
+          {data.trash.map(item=><div className="toolsRow" key={item.id}>
+            <b>{item.label}</b> · {fmt(item.until)}
+            <button disabled={!!busy} onClick={()=>run(tr("Đang cập nhật…"),()=>call("restore",item.id))}>
+              {tr("Khôi phục thẻ")}
+            </button>
+          </div>)}
+        </details>
+      )}
 
       {edit ? (
         <form className="googleForm" onSubmit={saveCard}>
@@ -518,13 +543,20 @@ export default function AppAccountsPanel({ appId, onMessage }) {
             >
               <Chrome /> {tr("Đăng nhập ngay")}
             </button>
+            {appId !== "claude" && (
+              <button type="button" disabled={!!busy} onClick={()=>run(tr("Đang mở Chrome…"),async()=>{
+                await invoke("open_app_chrome",{app:appId,profile:edit.profile});
+                setNotice(tr("Đã mở đăng nhập web. Phiên CLI vẫn giữ nguyên."));
+              })}>{tr("Chỉ mở web")}</button>
+            )}
           </footer>
         </form>
       ) : confirmRemove ? (
         <section className="googleForm">
           <h3>
-            {tr("Gỡ thẻ")} {confirmRemove.label}?
+            {tr("Gỡ thẻ")} {privacy ? "••••••" : confirmRemove.label}?
           </h3>
+          <p>{tr("Có thể khôi phục trong 7 ngày.")}</p>
           <footer>
             <button onClick={() => setConfirmRemove(null)}>{tr("Hủy")}</button>
             <button
@@ -552,14 +584,14 @@ export default function AppAccountsPanel({ appId, onMessage }) {
                     className={"account" + (isActive ? " current" : "")}
                   >
                     <div className="identity">
-                      <span>{(card.label || "?")[0].toUpperCase()}</span>
+                      <span>{privacy ? "•" : (card.label || "?")[0].toUpperCase()}</span>
                       <div className="grow">
-                        <b title={card.label}>{card.label}</b>
-                        <small>
+                        <b title={privacy ? "" : card.label}>{privacy ? "••••••" : card.label}</b>
+                        {!privacy && <small>
                           {card.profile
                             ? `Chrome · ${card.profile}`
                             : tr("Chưa liên kết Chrome")}
-                        </small>
+                        </small>}
                       </div>
                       {isActive ? (
                         <span className="badge">
@@ -577,6 +609,7 @@ export default function AppAccountsPanel({ appId, onMessage }) {
                       )}
                     </div>
                     <AccountPlan
+                      privacy={privacy}
                       app={appId}
                       card={card}
                       busy={busy}
