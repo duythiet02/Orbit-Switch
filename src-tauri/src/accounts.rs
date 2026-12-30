@@ -7,6 +7,7 @@ pub mod claude_meter;
 mod codex_install;
 mod codex_login;
 pub mod codex_quota;
+pub mod codex_resume;
 pub mod provider_quota;
 use std::{
     collections::BTreeMap,
@@ -29,9 +30,13 @@ pub struct AppAccount {
     #[serde(default)]
     pub plan: String,
     #[serde(default)]
+    pub live_plan: String,
+    #[serde(default)]
     pub manual_plan: String,
     #[serde(default)]
     pub captured_at: u64,
+    #[serde(default)]
+    pub sync_pending: bool,
     #[serde(default)]
     pub files: SessionFiles,
     #[serde(default)]
@@ -54,8 +59,9 @@ fn unix_secs() -> u64 {
 }
 
 fn slug_id(input: &str) -> String {
-    let clean: String = input
-        .trim()
+    let trimmed = input.trim();
+    let has_non_ascii = !trimmed.is_ascii();
+    let clean: String = trimmed
         .to_ascii_lowercase()
         .chars()
         .map(|c| {
@@ -66,7 +72,18 @@ fn slug_id(input: &str) -> String {
             }
         })
         .collect();
-    clean.trim_matches('-').chars().take(120).collect()
+    let base = clean.trim_matches('-');
+    if !has_non_ascii && !base.is_empty() {
+        return base.chars().take(120).collect();
+    }
+    let digest = format!("{:x}", Sha256::digest(trimmed.to_lowercase().as_bytes()));
+    let suffix = &digest[..6];
+    if base.is_empty() {
+        suffix.to_owned()
+    } else {
+        let prefix: String = base.chars().take(113).collect();
+        format!("{prefix}-{suffix}")
+    }
 }
 
 pub fn supports_snapshot(app: &str) -> bool {
@@ -91,13 +108,16 @@ pub fn extract_allowed_url(app: &str, line: &str) -> Option<String> {
         "open" => &[],
         _ => return None,
     };
-    // CLI color sequences and terminal tree borders can touch the URL.
+    // CLI color sequences, OSC-8 hyperlinks and terminal tree borders can touch the URL.
     let line = line.replace('\x1b', " ");
     for token in line.split_whitespace() {
-        let trimmed = token
-            .trim_start_matches(|c: char| matches!(c, '[' | ';' | 'm' | '0'..='9'))
-            .trim_start_matches(['│', '└', '├', '─', '>'])
-            .trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ','));
+        let cleaned = token
+            .trim_start_matches(|c: char| matches!(c, '[' | ';' | 'm' | ']' | '0'..='9'))
+            .trim_start_matches(['│', '└', '├', '─', '>']);
+        let cleaned = cleaned.split_once("]8;;").map_or(cleaned, |(_, u)| u);
+        let trimmed = cleaned.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | '│' | '.')
+        });
         if !trimmed.starts_with("https://") {
             continue;
         }
@@ -115,7 +135,20 @@ pub fn extract_allowed_url(app: &str, line: &str) -> Option<String> {
         if app == "claude_code" && !url.path().contains("oauth") && !url.path().contains("login") {
             continue;
         }
-        if allowed_hosts.is_empty() || allowed_hosts.contains(&host) {
+        if app == "open" {
+            let path = url.path().to_ascii_lowercase();
+            let looks_auth = path.contains("oauth")
+                || path.contains("authorize")
+                || path.contains("auth")
+                || path.contains("login")
+                || path.contains("device")
+                || host.starts_with("auth.");
+            if !looks_auth {
+                continue;
+            }
+            return Some(url.to_string());
+        }
+        if allowed_hosts.contains(&host) {
             return Some(url.to_string());
         }
     }
@@ -143,13 +176,13 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn jwt_claims(token: &str) -> Option<Value> {
+pub(crate) fn jwt_claims(token: &str) -> Option<Value> {
     let part = token.split('.').nth(1)?;
     let bytes = decode_base64url(part)?;
     serde_json::from_slice(&bytes).ok()
 }
 
-fn jwt_email(token: &str) -> Option<String> {
+pub(crate) fn jwt_email(token: &str) -> Option<String> {
     let v = jwt_claims(token)?;
     v["email"]
         .as_str()
@@ -161,17 +194,49 @@ fn jwt_email(token: &str) -> Option<String> {
 // Display metadata only. Never use a local plan claim to grant access.
 pub(crate) fn plan_name(value: &str) -> Option<&'static str> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "free" | "google ai free" => Some("Free"),
+        "free"
+        | "free-tier"
+        | "google ai free"
+        | "antigravity starter quota"
+        | "antigravity free" => Some("Free"),
         "go" => Some("Go"),
         "plus" | "google ai plus" => Some("Plus"),
-        "pro" | "google ai pro" => Some("Pro"),
+        "pro" | "standard-tier" | "gemini code assist standard" | "google ai pro" => Some("Pro"),
         "ultra" | "google ai ultra" => Some("Ultra"),
         "max" => Some("Max"),
         "team" => Some("Team"),
         "business" => Some("Business"),
-        "enterprise" => Some("Enterprise"),
+        "enterprise"
+        | "enterprise-tier"
+        | "gemini code assist enterprise"
+        | "google ai enterprise" => Some("Enterprise"),
         "edu" => Some("Edu"),
         _ => None,
+    }
+}
+
+pub(crate) fn update_live_plan(dir: &Path, app: &str, id: &str, plan: &str) {
+    let Some(canonical) = plan_name(plan) else {
+        return;
+    };
+    let lower = canonical.to_ascii_lowercase();
+    let Ok(_guard) = session_guard(dir) else {
+        return;
+    };
+    let Ok(mut book) = read_book(dir) else {
+        return;
+    };
+    let Some(card) = book
+        .apps
+        .get_mut(app)
+        .and_then(|items| items.iter_mut().find(|a| a.id == id))
+    else {
+        return;
+    };
+    if card.live_plan != lower || card.plan != lower {
+        card.live_plan = lower.clone();
+        card.plan = lower;
+        let _ = save_book(dir, &book);
     }
 }
 
@@ -264,7 +329,7 @@ fn auth_files_for(home: &Path, app: &str) -> Vec<(&'static str, PathBuf)> {
     }
 }
 
-fn read_opt(p: &Path) -> R<Option<String>> {
+pub(crate) fn read_opt(p: &Path) -> R<Option<String>> {
     if p.is_symlink() {
         return Err("Không đọc tệp liên kết tượng trưng.".into());
     }
@@ -275,7 +340,7 @@ fn read_opt(p: &Path) -> R<Option<String>> {
     }
 }
 
-fn write_opt(p: &Path, content: &Option<String>) -> R<()> {
+pub(crate) fn write_opt(p: &Path, content: &Option<String>) -> R<()> {
     if p.is_symlink() {
         return Err("Không ghi tệp liên kết tượng trưng.".into());
     }
@@ -318,17 +383,393 @@ fn open_identity(raw: &str) -> Option<String> {
     Some(format!("OpenCode ({}) · {}", ids.len(), &digest[..16]))
 }
 
+pub(crate) fn codex_auth_valid(auth: &Value) -> bool {
+    let tokens = &auth["tokens"];
+    tokens["access_token"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty())
+        && tokens["account_id"].as_str().is_some_and(|s| !s.is_empty())
+}
+
+pub(crate) fn jwt_exp_secs(token: &str) -> Option<u64> {
+    jwt_claims(token)?["exp"].as_u64()
+}
+
+pub(crate) fn gemini_expiry_secs(auth: &Value) -> u64 {
+    auth["expiry_date"]
+        .as_u64()
+        .or_else(|| {
+            auth["expiry_date"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v as u64)
+        })
+        .map(|v| if v > 10_000_000_000 { v / 1000 } else { v })
+        .unwrap_or(0)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CodexIdentity {
+    Valid {
+        workspace: String,
+        user_id: Option<String>,
+        email: Option<String>,
+    },
+    Missing,
+    Conflict,
+}
+
+pub(crate) fn classify_codex_identity(auth: &Value) -> CodexIdentity {
+    let tokens = &auth["tokens"];
+    let Some(acct) = tokens["account_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        // A partial workspace login cannot be treated as a legacy email-only card.
+        for token in ["id_token", "access_token"] {
+            if let Some(c) = tokens[token].as_str().and_then(jwt_claims) {
+                let info = &c["https://api.openai.com/auth"];
+                if ["chatgpt_account_id", "chatgpt_user_id", "user_id"]
+                    .iter()
+                    .any(|k| !info[*k].is_null())
+                {
+                    return CodexIdentity::Conflict;
+                }
+            }
+        }
+        return CodexIdentity::Missing;
+    };
+    let id_claims = tokens["id_token"].as_str().and_then(jwt_claims);
+    let access_claims = tokens["access_token"].as_str().and_then(jwt_claims);
+    for claims in [id_claims.as_ref(), access_claims.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(jwt_acct) = claims["https://api.openai.com/auth"]["chatgpt_account_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if jwt_acct != acct {
+                return CodexIdentity::Conflict;
+            }
+        }
+    }
+    let id_uid = id_claims.as_ref().and_then(|c| {
+        let info = &c["https://api.openai.com/auth"];
+        info["chatgpt_user_id"]
+            .as_str()
+            .or_else(|| info["user_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    let access_uid = access_claims.as_ref().and_then(|c| {
+        let info = &c["https://api.openai.com/auth"];
+        info["chatgpt_user_id"]
+            .as_str()
+            .or_else(|| info["user_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    if let (Some(a), Some(b)) = (&id_uid, &access_uid) {
+        if a != b {
+            return CodexIdentity::Conflict;
+        }
+    }
+    let user_id = id_uid.or(access_uid);
+    let email = tokens["id_token"].as_str().and_then(jwt_email).or_else(|| {
+        auth["email"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| s.contains('@'))
+            .map(str::to_ascii_lowercase)
+    });
+    CodexIdentity::Valid {
+        workspace: acct,
+        user_id,
+        email,
+    }
+}
+
+pub(crate) fn codex_identity_parts(
+    auth: &Value,
+) -> Option<(String, Option<String>, Option<String>)> {
+    match classify_codex_identity(auth) {
+        CodexIdentity::Valid {
+            workspace,
+            user_id,
+            email,
+        } => Some((workspace, user_id, email)),
+        CodexIdentity::Missing | CodexIdentity::Conflict => None,
+    }
+}
+
+pub(crate) fn codex_same_identity(a: &Value, b: &Value) -> bool {
+    let (Some((a_acct, a_uid, a_email)), Some((b_acct, b_uid, b_email))) =
+        (codex_identity_parts(a), codex_identity_parts(b))
+    else {
+        return false;
+    };
+    if a_acct != b_acct {
+        return false;
+    }
+    match (a_uid.as_deref(), b_uid.as_deref()) {
+        (Some(au), Some(bu)) => {
+            if au != bu {
+                return false;
+            }
+            if let (Some(ae), Some(be)) = (a_email.as_deref(), b_email.as_deref()) {
+                return ae.eq_ignore_ascii_case(be);
+            }
+            true
+        }
+        _ => match (a_email.as_deref(), b_email.as_deref()) {
+            (Some(ae), Some(be)) => ae.eq_ignore_ascii_case(be),
+            _ => false,
+        },
+    }
+}
+
+fn codex_last_refresh_secs(auth: &Value) -> u64 {
+    auth["last_refresh"]
+        .as_str()
+        .and_then(router::oauth_pool::parse_rfc3339_unix_secs)
+        .unwrap_or(0)
+}
+
+/// Returns true only when `candidate` is strictly newer than `existing`.
+/// Compares JWT `exp` first, then `last_refresh` (handles same-`exp` rotated refresh tokens),
+/// and finally presence of `refresh_token` when timestamps tie.
+pub(crate) fn codex_auth_is_newer(candidate: &Value, existing: &Value) -> bool {
+    let cand_exp = candidate["tokens"]["access_token"]
+        .as_str()
+        .and_then(jwt_exp_secs)
+        .unwrap_or(0);
+    let exist_exp = existing["tokens"]["access_token"]
+        .as_str()
+        .and_then(jwt_exp_secs)
+        .unwrap_or(0);
+    if cand_exp != exist_exp {
+        return cand_exp > exist_exp;
+    }
+    let cand_lr = codex_last_refresh_secs(candidate);
+    let exist_lr = codex_last_refresh_secs(existing);
+    if cand_lr != exist_lr {
+        return cand_lr > exist_lr;
+    }
+    let cand_rt = candidate["tokens"]["refresh_token"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty());
+    let exist_rt = existing["tokens"]["refresh_token"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty());
+    cand_rt && !exist_rt
+}
+
+pub(crate) fn gemini_auth_is_newer(candidate: &Value, existing: &Value) -> bool {
+    let cand_exp = gemini_expiry_secs(candidate);
+    let exist_exp = gemini_expiry_secs(existing);
+    if cand_exp != exist_exp {
+        return cand_exp > exist_exp;
+    }
+    let cand_rt = candidate["refresh_token"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty());
+    let exist_rt = existing["refresh_token"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty());
+    cand_rt && !exist_rt
+}
+
+const MAX_ACCOUNT_ID_LEN: usize = 120;
+
+fn join_bounded_id(prefix: &str, suffix: &str) -> String {
+    let max_prefix = MAX_ACCOUNT_ID_LEN.saturating_sub(suffix.len() + 1);
+    let trimmed: String = prefix.chars().take(max_prefix).collect();
+    let trimmed = trimmed.trim_matches('-');
+    if trimmed.is_empty() {
+        suffix.chars().take(MAX_ACCOUNT_ID_LEN).collect()
+    } else {
+        format!("{trimmed}-{suffix}")
+    }
+}
+
+fn codex_workspace_slug(
+    label: &str,
+    ws: &str,
+    uid: Option<&str>,
+    existing: &[AppAccount],
+) -> String {
+    let base = slug_id(label);
+    if !existing.iter().any(|card| card.id == base) {
+        return base;
+    }
+    let digest = sha2::Sha256::digest(format!("{ws}\0{}", uid.unwrap_or("")).as_bytes());
+    let hex = format!("{digest:x}");
+    for len in [8usize, 12usize, 16usize] {
+        let candidate = join_bounded_id(&base, &hex[..len]);
+        if !existing.iter().any(|card| card.id == candidate) {
+            return candidate;
+        }
+    }
+    for n in 2..=1024usize {
+        let suffix = format!("{}-{n}", &hex[..8]);
+        let candidate = join_bounded_id(&base, &suffix);
+        if !existing.iter().any(|card| card.id == candidate) {
+            return candidate;
+        }
+    }
+    join_bounded_id(&base, &hex[..24])
+}
+
+const CODEX_MISMATCH: &str =
+    "Phiên Codex thiếu hoặc mâu thuẫn thông tin workspace. Hãy đăng nhập lại trước khi lưu.";
+
+fn compatible_codex_snapshot(old: &Value, new: &Value) -> bool {
+    match (classify_codex_identity(old), classify_codex_identity(new)) {
+        (CodexIdentity::Valid { .. }, CodexIdentity::Valid { .. }) => codex_same_identity(old, new),
+        (CodexIdentity::Missing, CodexIdentity::Missing) => {
+            if old == new {
+                return true;
+            }
+            let email = |v: &Value| {
+                v["tokens"]["id_token"]
+                    .as_str()
+                    .and_then(jwt_email)
+                    .or_else(|| {
+                        v["email"]
+                            .as_str()
+                            .filter(|e| e.contains('@'))
+                            .map(str::to_ascii_lowercase)
+                    })
+            };
+            // Legacy metadata-only changes are safe only with the same credentials.
+            email(old).is_some()
+                && email(old) == email(new)
+                && old["OPENAI_API_KEY"] == new["OPENAI_API_KEY"]
+                && ["refresh_token", "access_token"]
+                    .iter()
+                    .all(|k| old["tokens"][*k] == new["tokens"][*k])
+        }
+        _ => false,
+    }
+}
+
+fn codex_card_matches(card: &AppAccount, live: &Value) -> bool {
+    match card.files.get("auth.json").and_then(Option::as_deref) {
+        None => true,
+        Some(raw) => serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
+            .is_ok_and(|old| compatible_codex_snapshot(&old, live)),
+    }
+}
+
+fn account_id_for_live(home: &Path, book: &AppAccountBook, app: &str, label: &str) -> String {
+    if app == "codex" {
+        if let Ok(Some(raw)) = read_opt(&home.join(".codex/auth.json")) {
+            if let Ok(live) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                match classify_codex_identity(&live) {
+                    // Never fall back to email matching when workspace/user claims conflict (BUG-05).
+                    CodexIdentity::Conflict => return String::new(),
+                    CodexIdentity::Valid {
+                        workspace, user_id, ..
+                    } => {
+                        let items = book.apps.get("codex").map(Vec::as_slice).unwrap_or(&[]);
+                        // 1. Strict match: same workspace + user/email
+                        if let Some(found) = items.iter().find(|card| {
+                            card.files
+                                .get("auth.json")
+                                .and_then(Option::as_deref)
+                                .and_then(|s| {
+                                    serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}'))
+                                        .ok()
+                                })
+                                .is_some_and(|saved| codex_same_identity(&saved, &live))
+                        }) {
+                            return found.id.clone();
+                        }
+                        // 2. Uncaptured card with matching label
+                        if let Some(found) = items.iter().find(|card| {
+                            !card.files.values().any(Option::is_some)
+                                && card.label.eq_ignore_ascii_case(label)
+                        }) {
+                            return found.id.clone();
+                        }
+                        // 3. Never fall through to email-only matching when live identity is known.
+                        return codex_workspace_slug(label, &workspace, user_id.as_deref(), items);
+                    }
+                    CodexIdentity::Missing => {
+                        let key = account_id(book, app, label);
+                        if book.apps.get(app).is_some_and(|items| {
+                            items
+                                .iter()
+                                .any(|c| c.id == key && !codex_card_matches(c, &live))
+                        }) {
+                            return String::new();
+                        }
+                        return key;
+                    }
+                }
+            }
+        }
+        return String::new();
+    }
+    account_id(book, app, label)
+}
+
 fn account_id(book: &AppAccountBook, app: &str, label: &str) -> String {
-    if app == "open" {
-        if let Some(match_card) = book.apps.get(app).into_iter().flatten().find(|card| {
-            card.files
-                .get("auth.json")
-                .and_then(Option::as_deref)
-                .and_then(open_identity)
-                .as_deref()
-                == Some(label)
-        }) {
-            return match_card.id.clone();
+    if let Some(items) = book.apps.get(app) {
+        let found = match app {
+            "open" => items.iter().find(|card| {
+                card.files
+                    .get("auth.json")
+                    .and_then(Option::as_deref)
+                    .and_then(open_identity)
+                    .as_deref()
+                    == Some(label)
+            }),
+            "codex" => items.iter().find(|card| {
+                card.files
+                    .get("auth.json")
+                    .and_then(Option::as_deref)
+                    .and_then(|s| {
+                        serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok()
+                    })
+                    .and_then(|v| {
+                        v["tokens"]["id_token"]
+                            .as_str()
+                            .and_then(jwt_email)
+                            .or_else(|| v["email"].as_str().map(str::to_owned))
+                    })
+                    .is_some_and(|e| e.eq_ignore_ascii_case(label))
+            }),
+            "claude_code" => items.iter().find(|card| {
+                card.claude_oauth_account
+                    .as_ref()
+                    .and_then(|oa| {
+                        oa["emailAddress"]
+                            .as_str()
+                            .or_else(|| oa["displayName"].as_str())
+                    })
+                    .is_some_and(|e| e.eq_ignore_ascii_case(label))
+            }),
+            "gemini_cli" => items.iter().find(|card| {
+                card.files
+                    .get("google_accounts.json")
+                    .and_then(Option::as_deref)
+                    .and_then(|s| {
+                        serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok()
+                    })
+                    .and_then(|v| v["active"].as_str().map(str::to_owned))
+                    .is_some_and(|e| e.eq_ignore_ascii_case(label))
+            }),
+            _ => None,
+        };
+        if let Some(card) = found {
+            return card.id.clone();
         }
     }
     slug_id(label)
@@ -355,13 +796,27 @@ pub fn detect_live(home: &Path, app: &str) -> (bool, String, String) {
             let Ok(Some(raw)) = read_opt(&home.join(".codex/auth.json")) else {
                 return (false, String::new(), String::new());
             };
-            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-                return (true, "Codex đã đăng nhập".into(), String::new());
+            let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+                return (false, String::new(), String::new());
             };
+            let has_api = v["OPENAI_API_KEY"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_tokens = ["access_token", "id_token", "refresh_token"]
+                .iter()
+                .any(|k| v["tokens"][*k].as_str().is_some_and(|s| !s.is_empty()));
             let email = v["tokens"]["id_token"]
                 .as_str()
                 .and_then(jwt_email)
-                .or_else(|| v["email"].as_str().map(str::to_ascii_lowercase));
+                .or_else(|| {
+                    v["email"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_ascii_lowercase)
+                });
+            if !has_api && !has_tokens && email.is_none() {
+                return (false, String::new(), String::new());
+            }
             let plan = codex_plan(&v).unwrap_or_default().to_ascii_lowercase();
             if let Some(e) = email {
                 (true, e, plan)
@@ -373,14 +828,17 @@ pub fn detect_live(home: &Path, app: &str) -> (bool, String, String) {
         }
         "claude_code" => {
             let has_creds = home.join(".claude/.credentials.json").is_file();
+            if !has_creds {
+                return (false, String::new(), String::new());
+            }
             let claude_json = read_opt(&home.join(".claude.json"))
                 .ok()
                 .flatten()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok());
             let credentials = read_opt(&home.join(".claude/.credentials.json"))
                 .ok()
                 .flatten()
-                .and_then(|s| serde_json::from_str(&s).ok())
+                .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
                 .unwrap_or(Value::Null);
             let plan = claude_plan(
                 &credentials,
@@ -398,11 +856,7 @@ pub fn detect_live(home: &Path, app: &str) -> (bool, String, String) {
                     return (true, email, plan);
                 }
             }
-            if has_creds {
-                (true, "Claude Code đã đăng nhập".into(), plan)
-            } else {
-                (false, String::new(), String::new())
-            }
+            (true, "Claude Code đã đăng nhập".into(), plan)
         }
         "gemini_cli" => {
             let has_creds = home.join(".gemini/oauth_creds.json").is_file();
@@ -444,6 +898,7 @@ fn capture_files(home: &Path, app: &str) -> R<(SessionFiles, Option<Value>)> {
     }
     let claude_oauth = if app == "claude_code" {
         let config = read_opt(&home.join(".claude.json"))?
+            .map(|s| s.trim_start_matches('\u{feff}').to_owned())
             .filter(|s| !s.trim().is_empty())
             .map(|s| serde_json::from_str::<serde_json::Map<String, Value>>(&s))
             .transpose()
@@ -462,26 +917,27 @@ fn restore_files(
     claude_oauth: &Option<Value>,
 ) -> R<()> {
     for (key, path) in auth_files_for(home, app) {
-        if let Some(content) = files.get(key) {
-            write_opt(&path, content)?;
-        }
+        let content = files.get(key).unwrap_or(&None);
+        write_opt(&path, content)?;
     }
     if app == "claude_code" {
         let cfg_path = home.join(".claude.json");
         let existing = read_opt(&cfg_path)?;
         let mut obj: Value = existing
             .as_deref()
+            .map(|s| s.trim_start_matches('\u{feff}'))
             .filter(|s| !s.trim().is_empty())
             .map(serde_json::from_str)
             .transpose()
             .map_err(|_| "Tệp ~/.claude.json không hợp lệ")?
             .unwrap_or_else(|| json!({}));
-        if let Some(map) = obj.as_object_mut() {
-            if let Some(oa) = claude_oauth {
-                map.insert("oauthAccount".into(), oa.clone());
-            } else {
-                map.remove("oauthAccount");
-            }
+        let map = obj
+            .as_object_mut()
+            .ok_or("Tệp ~/.claude.json không hợp lệ")?;
+        if let Some(oa) = claude_oauth {
+            map.insert("oauthAccount".into(), oa.clone());
+        } else {
+            map.remove("oauthAccount");
         }
         write_opt(
             &cfg_path,
@@ -497,9 +953,24 @@ fn clear_local_auth_files(home: &Path, app: &str) {
             let _ = fs::remove_file(&path);
         }
     }
+    if app == "claude_code" {
+        let cfg_path = home.join(".claude.json");
+        if let Ok(Some(raw)) = read_opt(&cfg_path) {
+            if let Ok(mut obj) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                if let Some(map) = obj.as_object_mut() {
+                    if map.remove("oauthAccount").is_some() {
+                        let _ = write_opt(
+                            &cfg_path,
+                            &Some(serde_json::to_string_pretty(&obj).unwrap() + "\n"),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
-fn read_book(dir: &Path) -> R<AppAccountBook> {
+pub(crate) fn read_book(dir: &Path) -> R<AppAccountBook> {
     let mut book = load::<AppAccountBook>(&dir.join("sessions.dat"))?.unwrap_or_default();
     let now = unix_secs();
     for items in book.trash.values_mut() {
@@ -508,20 +979,32 @@ fn read_book(dir: &Path) -> R<AppAccountBook> {
     Ok(book)
 }
 
-fn session_guard(dir: &Path) -> R<fs::File> {
+pub(crate) const SESSION_LOCK_BUSY: &str = "Đang xử lý tài khoản. Hãy đợi thao tác trước hoàn tất.";
+
+pub(crate) fn is_lock_busy_error(err: &str) -> bool {
+    err == SESSION_LOCK_BUSY
+}
+
+fn session_lock_error(e: std::io::Error) -> &'static str {
+    if e.kind() == std::io::ErrorKind::WouldBlock || matches!(e.raw_os_error(), Some(32 | 33)) {
+        SESSION_LOCK_BUSY
+    } else {
+        "Cannot open session lock."
+    }
+}
+pub(crate) fn session_guard(dir: &Path) -> R<fs::File> {
     fs::create_dir_all(dir).map_err(|_| "Cannot open session directory.")?;
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(dir.join("sessions.lock"))
-        .map_err(|_| "Cannot open session lock.")?;
-    fs2::FileExt::try_lock_exclusive(&file)
-        .map_err(|_| "Đang xử lý tài khoản. Hãy đợi thao tác trước hoàn tất.")?;
+        .map_err(session_lock_error)?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(session_lock_error)?;
     Ok(file)
 }
 
-fn save_book(dir: &Path, book: &AppAccountBook) -> R<()> {
+pub(crate) fn save_book(dir: &Path, book: &AppAccountBook) -> R<()> {
     fs::create_dir_all(dir).map_err(|_| "Không tạo được thư mục Orbit")?;
     save(&dir.join("sessions.dat"), book)
 }
@@ -546,7 +1029,7 @@ fn session_lock_and_bin_are_isolated() {
 fn sanitize_response(app: &str, home: &Path, book: &AppAccountBook, notice: &str) -> Value {
     let (has_live, active_label, live_plan) = detect_live(home, app);
     let active_id = if has_live {
-        account_id(book, app, &active_label)
+        account_id_for_live(home, book, app, &active_label)
     } else {
         String::new()
     };
@@ -557,18 +1040,19 @@ fn sanitize_response(app: &str, home: &Path, book: &AppAccountBook, notice: &str
             items
                 .iter()
                 .map(|a| {
-                    let has_snap =
-                        a.files.values().any(Option::is_some) || a.claude_oauth_account.is_some();
-                    let detected = if matches!(app, "codex" | "claude_code")
-                        && a.id == active_id
-                        && !live_plan.is_empty()
-                    {
-                        plan_name(&live_plan)
-                            .or_else(|| (live_plan == "api_key").then_some("api_key"))
-                    } else {
-                        detected_plan(app, a)
-                    };
-                    let plan = if matches!(app, "codex" | "claude_code") {
+                    let has_snap = a.files.values().any(Option::is_some);
+                    let detected = plan_name(&a.live_plan).or_else(|| {
+                        if matches!(app, "codex" | "claude_code")
+                            && a.id == active_id
+                            && !live_plan.is_empty()
+                        {
+                            plan_name(&live_plan)
+                                .or_else(|| (live_plan == "api_key").then_some("api_key"))
+                        } else {
+                            detected_plan(app, a)
+                        }
+                    });
+                    let plan = if matches!(app, "codex" | "claude_code" | "gemini_cli") {
                         detected
                             .or_else(|| plan_name(&a.plan))
                             .unwrap_or_default()
@@ -605,7 +1089,270 @@ fn sanitize_response(app: &str, home: &Path, book: &AppAccountBook, notice: &str
     })
 }
 
+#[test]
+fn live_plan_overrides_stale_jwt_without_touching_manual_plan() {
+    use base64::Engine;
+    let tmp = tempfile::tempdir().unwrap();
+    let claims = json!({
+        "email": "user@example.com",
+        "https://api.openai.com/auth": {
+            "chatgpt_plan_type": "plus"
+        }
+    });
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+    let jwt = format!("hdr.{b64}.sig");
+    let auth = json!({"tokens":{"id_token":jwt}});
+    let mut book = AppAccountBook::default();
+    book.apps.insert(
+        "codex".into(),
+        vec![AppAccount {
+            id: "u".into(),
+            label: "user@example.com".into(),
+            plan: "plus".into(),
+            manual_plan: "Pro".into(),
+            files: SessionFiles::from([("auth.json".into(), Some(auth.to_string()))]),
+            ..Default::default()
+        }],
+    );
+    save_book(tmp.path(), &book).unwrap();
+    update_live_plan(tmp.path(), "codex", "u", "team");
+    let updated = read_book(tmp.path()).unwrap();
+    let res = sanitize_response("codex", tmp.path(), &updated, "");
+    assert_eq!(res["list"][0]["detected_plan"], "Team");
+    assert_eq!(res["list"][0]["plan"], "team");
+    assert_eq!(res["list"][0]["manual_plan"], "Pro");
+    assert_eq!(plan_name("standard-tier"), Some("Pro"));
+    assert_eq!(plan_name("free-tier"), Some("Free"));
+    assert_eq!(plan_name("enterprise-tier"), Some("Enterprise"));
+}
+
+#[test]
+fn codex_workspace_isolation_and_preserve_live_freshness() {
+    use base64::Engine;
+    let make_auth = |ws: &str, uid: &str, email: &str, exp: u64, lr: &str, rt: &str| {
+        let claims = json!({
+            "email": email,
+            "exp": exp,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": ws,
+                "chatgpt_user_id": uid
+            }
+        });
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let jwt = format!("hdr.{b64}.sig");
+        json!({
+            "last_refresh": lr,
+            "tokens": {
+                "account_id": ws,
+                "access_token": jwt,
+                "id_token": jwt,
+                "refresh_token": rt
+            }
+        })
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let dir = tmp.path().join("OrbitDirect");
+    fs::create_dir_all(home.join(".codex")).unwrap();
+
+    // Same email across two workspaces must create two distinct cards
+    let ws1 = make_auth(
+        "ws-personal",
+        "u-1",
+        "me@example.com",
+        200,
+        "2026-01-01T00:00:00Z",
+        "rt-1",
+    );
+    let ws2 = make_auth(
+        "ws-team999",
+        "u-1",
+        "me@example.com",
+        200,
+        "2026-01-01T00:00:00Z",
+        "rt-2",
+    );
+    let mut book = AppAccountBook::default();
+    fs::write(home.join(".codex/auth.json"), ws1.to_string()).unwrap();
+    preserve_live(&home, &dir, "codex", &mut book, None).unwrap();
+    fs::write(home.join(".codex/auth.json"), ws2.to_string()).unwrap();
+    preserve_live(&home, &dir, "codex", &mut book, None).unwrap();
+    assert_eq!(book.apps["codex"].len(), 2);
+    assert_ne!(book.apps["codex"][0].id, book.apps["codex"][1].id);
+
+    // Same exp with newer last_refresh in vault (rotated refresh token) must NOT be downgraded and heals live file
+    let ws1_rotated = make_auth(
+        "ws-personal",
+        "u-1",
+        "me@example.com",
+        200,
+        "2026-01-02T00:00:00Z",
+        "rt-new",
+    );
+    assert!(codex_auth_is_newer(&ws1_rotated, &ws1));
+    assert!(!codex_auth_is_newer(&ws1, &ws1_rotated));
+    book.apps.get_mut("codex").unwrap()[0]
+        .files
+        .insert("auth.json".into(), Some(ws1_rotated.to_string()));
+    save_book(&dir, &book).unwrap();
+    fs::write(home.join(".codex/auth.json"), ws1.to_string()).unwrap();
+    preserve_live(&home, &dir, "codex", &mut book, None).unwrap();
+    let healed: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".codex/auth.json")).unwrap()).unwrap();
+    assert_eq!(healed["tokens"]["refresh_token"], "rt-new");
+    let vault_val: Value =
+        serde_json::from_str(book.apps["codex"][0].files["auth.json"].as_deref().unwrap()).unwrap();
+    assert_eq!(vault_val["tokens"]["refresh_token"], "rt-new");
+
+    // BUG-05: custom card ID ("work") with same email & user_id MUST NOT capture a different workspace
+    let tmp2 = tempfile::tempdir().unwrap();
+    let home2 = tmp2.path().join("home");
+    let dir2 = tmp2.path().join("OrbitDirect");
+    fs::create_dir_all(home2.join(".codex")).unwrap();
+    let ws_work = make_auth(
+        "ws-personal",
+        "u-same",
+        "shared@example.com",
+        300,
+        "2026-01-01T00:00:00Z",
+        "rt-work",
+    );
+    let ws_shared_team = make_auth(
+        "ws-shared1234-team",
+        "u-same",
+        "shared@example.com",
+        300,
+        "2026-01-01T00:00:00Z",
+        "rt-team",
+    );
+    let ws_shared_ent = make_auth(
+        "ws-shared1234-ent",
+        "u-same",
+        "shared@example.com",
+        300,
+        "2026-01-01T00:00:00Z",
+        "rt-ent",
+    );
+    let mut book2 = AppAccountBook::default();
+    book2.apps.insert(
+        "codex".into(),
+        vec![AppAccount {
+            id: "work".into(),
+            label: "Work".into(),
+            files: SessionFiles::from([("auth.json".into(), Some(ws_work.to_string()))]),
+            ..Default::default()
+        }],
+    );
+    save_book(&dir2, &book2).unwrap();
+
+    fs::write(home2.join(".codex/auth.json"), ws_work.to_string()).unwrap();
+    assert_eq!(
+        account_id_for_live(&home2, &book2, "codex", "shared@example.com"),
+        "work"
+    );
+
+    // Different workspace with same email & user_id must NOT resolve to "work"
+    fs::write(home2.join(".codex/auth.json"), ws_shared_team.to_string()).unwrap();
+    let team_id = account_id_for_live(&home2, &book2, "codex", "shared@example.com");
+    assert_ne!(team_id, "work");
+    // Explicit capture onto "work" with another workspace MUST be rejected
+    assert!(app_accounts_at(&home2, &dir2, "codex", "capture", "work", "Work", "").is_err());
+    // Implicit capture allocates a separate card for ws_shared_team
+    app_accounts_at(&home2, &dir2, "codex", "capture", "", "", "").unwrap();
+    // Third workspace sharing the first 10 chars MUST also get its own distinct card
+    fs::write(home2.join(".codex/auth.json"), ws_shared_ent.to_string()).unwrap();
+    app_accounts_at(&home2, &dir2, "codex", "capture", "", "", "").unwrap();
+    let final_book = read_book(&dir2).unwrap();
+    assert_eq!(final_book.apps["codex"].len(), 3);
+    let ids: std::collections::HashSet<_> = final_book.apps["codex"]
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert!(ids.contains("work"));
+
+    // BUG-05: conflicting account_id vs JWT chatgpt_account_id MUST NOT match any existing card
+    let conflicting_claims = json!({
+        "email": "shared@example.com",
+        "exp": 500,
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "ws-jwt-other",
+            "chatgpt_user_id": "u-same"
+        }
+    });
+    let conf_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(conflicting_claims.to_string());
+    let conf_jwt = format!("hdr.{conf_b64}.sig");
+    let conflicting = json!({"tokens":{"account_id":"ws-personal","access_token":conf_jwt,"id_token":conf_jwt,"refresh_token":"rt-c"}});
+    assert_eq!(
+        classify_codex_identity(&conflicting),
+        CodexIdentity::Conflict
+    );
+    fs::write(home2.join(".codex/auth.json"), conflicting.to_string()).unwrap();
+    assert!(account_id_for_live(&home2, &final_book, "codex", "shared@example.com").is_empty());
+    assert!(app_accounts_at(&home2, &dir2, "codex", "capture", "", "", "").is_err());
+
+    // Neither passive reads nor explicit captures may reassign the old card
+    // if an incoming session has lost workspace metadata.
+    let unchanged = fs::read(dir2.join("sessions.dat")).unwrap();
+    let mut partial = ws_shared_team.clone();
+    partial["tokens"]
+        .as_object_mut()
+        .unwrap()
+        .remove("account_id");
+    for incoming in [
+        partial,
+        json!({"email":"shared@example.com","tokens":{"access_token":"different"}}),
+    ] {
+        fs::write(home2.join(".codex/auth.json"), incoming.to_string()).unwrap();
+        assert!(app_accounts_at(&home2, &dir2, "codex", "capture", "work", "Work", "").is_err());
+        assert!(app_accounts_at(&home2, &dir2, "codex", "capture", "", "", "").is_err());
+        app_accounts_at(&home2, &dir2, "codex", "read", "", "", "").unwrap();
+        assert_eq!(fs::read(dir2.join("sessions.dat")).unwrap(), unchanged);
+    }
+
+    // BUG-34: long labels >= 120 chars & colliding workspaces never loop and stay <= 120 chars
+    for len in [119usize, 120, 121, 500, 1000] {
+        let long_label = "a".repeat(len);
+        let mut list = vec![AppAccount {
+            id: slug_id(&long_label),
+            label: long_label.clone(),
+            ..Default::default()
+        }];
+        let id1 = codex_workspace_slug(&long_label, "ws-long-1", Some("u-1"), &list);
+        assert!(id1.len() <= MAX_ACCOUNT_ID_LEN && id1 != list[0].id);
+        list.push(AppAccount {
+            id: id1.clone(),
+            label: long_label.clone(),
+            ..Default::default()
+        });
+        let id2 = codex_workspace_slug(&long_label, "ws-long-1", Some("u-1"), &list);
+        assert!(id2.len() <= MAX_ACCOUNT_ID_LEN && id2 != list[0].id && id2 != id1);
+    }
+    let vn = "Tài khoản công ty siêu dài ".repeat(12);
+    let vn_list = vec![AppAccount {
+        id: slug_id(&vn),
+        label: vn.clone(),
+        ..Default::default()
+    }];
+    let vn_next = codex_workspace_slug(&vn, "ws-vn-2", Some("u-vn"), &vn_list);
+    assert!(vn_next.len() <= MAX_ACCOUNT_ID_LEN && vn_next != vn_list[0].id);
+}
+
 // Persist the outgoing account before replacing its local files.
+// Never overwrites a newer vault token with an older live token; heals stale live files from vault when `heal_live` is true.
+fn valid_gemini_snapshot(files: &SessionFiles) -> bool {
+    files
+        .get("oauth_creds.json")
+        .and_then(Option::as_deref)
+        .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
+        .is_some_and(|v| {
+            ["access_token", "refresh_token", "token"]
+                .iter()
+                .any(|key| v[*key].as_str().is_some_and(|t| !t.trim().is_empty()))
+        })
+}
+
 fn preserve_live(
     home: &Path,
     dir: &Path,
@@ -613,32 +1360,147 @@ fn preserve_live(
     book: &mut AppAccountBook,
     target: Option<&str>,
 ) -> R<()> {
+    preserve_live_opts(home, dir, app, book, target, true)
+}
+
+pub(super) fn preserve_live_opts(
+    home: &Path,
+    dir: &Path,
+    app: &str,
+    book: &mut AppAccountBook,
+    target: Option<&str>,
+    heal_live: bool,
+) -> R<()> {
+    let observed = if app == "codex" {
+        read_opt(&home.join(".codex/auth.json"))?
+    } else {
+        None
+    };
     let (active, label, plan) = detect_live(home, app);
     if !active {
         return Ok(());
     }
-    let id = account_id(book, app, &label);
+    let id = account_id_for_live(home, book, app, &label);
+    if app == "codex" && id.is_empty() {
+        return if target.is_some() {
+            Err("Phiên Codex có thông tin workspace mâu thuẫn.".into())
+        } else {
+            Ok(())
+        };
+    }
     if target == Some(id.as_str()) {
         return Ok(());
     }
     let (files, oauth) = capture_files(home, app)?;
-    if !files.values().any(Option::is_some) && oauth.is_none() {
+    if app == "gemini_cli" && !valid_gemini_snapshot(&files) {
         return if target.is_some() {
             Err("Không lưu được phiên hiện tại.".into())
         } else {
             Ok(())
         };
     }
+    if app == "codex" && files.get("auth.json") != Some(&observed) {
+        return Err(CODEX_MISMATCH.into());
+    }
+    if !files.values().any(Option::is_some) {
+        return if target.is_some() {
+            Err("Không lưu được phiên hiện tại.".into())
+        } else {
+            Ok(())
+        };
+    }
+    let mut changed = false;
     let items = book.apps.entry(app.to_owned()).or_default();
-    let index = items.iter().position(|a| a.id == id).unwrap_or_else(|| {
+    let index = if let Some(pos) = items.iter().position(|a| a.id == id) {
+        pos
+    } else {
+        changed = true;
         items.push(AppAccount {
             id,
             label,
             ..Default::default()
         });
         items.len() - 1
-    });
+    };
     let current = &mut items[index];
+    if app == "codex" {
+        let auth = files
+            .get("auth.json")
+            .and_then(Option::as_ref)
+            .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
+            .ok_or(CODEX_MISMATCH)?;
+        if classify_codex_identity(&auth) == CodexIdentity::Conflict
+            || !codex_card_matches(current, &auth)
+        {
+            return Err(CODEX_MISMATCH.into());
+        }
+    }
+    if !changed {
+        let existing_raw = match app {
+            "codex" => current.files.get("auth.json").and_then(Option::as_deref),
+            "gemini_cli" => current
+                .files
+                .get("oauth_creds.json")
+                .and_then(Option::as_deref),
+            _ => None,
+        };
+        let live_raw = match app {
+            "codex" => files.get("auth.json").and_then(Option::as_deref),
+            "gemini_cli" => files.get("oauth_creds.json").and_then(Option::as_deref),
+            _ => None,
+        };
+        if let (Some(er), Some(lr)) = (existing_raw, live_raw) {
+            if let (Ok(exist_v), Ok(live_v)) = (
+                serde_json::from_str::<Value>(er.trim_start_matches('\u{feff}')),
+                serde_json::from_str::<Value>(lr.trim_start_matches('\u{feff}')),
+            ) {
+                if app == "codex" {
+                    if classify_codex_identity(&live_v) == CodexIdentity::Conflict {
+                        return if target.is_some() {
+                            Err("Phiên Codex có thông tin workspace mâu thuẫn.".into())
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    if codex_auth_valid(&exist_v)
+                        && codex_identity_parts(&exist_v).is_some()
+                        && codex_identity_parts(&live_v).is_some()
+                        && !codex_same_identity(&exist_v, &live_v)
+                    {
+                        return Ok(());
+                    }
+                    if !codex_auth_is_newer(&live_v, &exist_v) {
+                        if heal_live && codex_auth_is_newer(&exist_v, &live_v) {
+                            // Vault has a strictly fresher token (e.g. live sync failed after router refresh).
+                            write_opt(&home.join(".codex/auth.json"), &Some(er.to_owned()))?;
+                            if current.sync_pending {
+                                current.sync_pending = false;
+                                save_book(dir, book)?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                } else if app == "gemini_cli" && !gemini_auth_is_newer(&live_v, &exist_v) {
+                    if heal_live && gemini_auth_is_newer(&exist_v, &live_v) {
+                        write_opt(&home.join(".gemini/oauth_creds.json"), &Some(er.to_owned()))?;
+                        if current.sync_pending {
+                            current.sync_pending = false;
+                            save_book(dir, book)?;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if current.files == files && current.claude_oauth_account == oauth {
+            if !plan.is_empty() && current.plan != plan {
+                current.plan = plan;
+                return save_book(dir, book);
+            }
+            return Ok(());
+        }
+    }
+    current.sync_pending = false;
     current.files = files;
     current.claude_oauth_account = oauth;
     current.captured_at = unix_secs();
@@ -658,8 +1520,7 @@ fn switch_target<'a>(book: &'a AppAccountBook, app: &str, id: &str) -> R<&'a App
         .get(app)
         .and_then(|items| items.iter().find(|a| a.id == key))
         .ok_or("Không tìm thấy thẻ tài khoản.")?;
-    let has_snap =
-        target.files.values().any(Option::is_some) || target.claude_oauth_account.is_some();
+    let has_snap = target.files.values().any(Option::is_some);
     if !has_snap {
         return Err(
             "Tài khoản này chưa lưu phiên. Hãy bấm Chuyển để đăng nhập tự động qua Chrome lần đầu."
@@ -688,7 +1549,10 @@ pub fn app_accounts_at(
     let mut notice = String::new();
     match op {
         "read" => {
-            if supports_snapshot(app) {
+            if router::oauth_pool::retry_pending_sync(home, dir, app, &mut book)? {
+                notice = "Đã lưu phiên mới. Orbit sẽ thử đồng bộ lại khi đọc danh sách tài khoản."
+                    .into();
+            } else if supports_snapshot(app) {
                 preserve_live(home, dir, app, &mut book, None)?;
             }
         }
@@ -734,12 +1598,19 @@ pub fn app_accounts_at(
             if !supports_snapshot(app) {
                 return Err("Ứng dụng này không hỗ trợ lưu phiên tệp cục bộ.".into());
             }
+            let observed = if app == "codex" {
+                read_opt(&home.join(".codex/auth.json"))?
+            } else {
+                None
+            };
             let (has_live, detected_label, plan) = detect_live(home, app);
             if !has_live {
                 return Err("Chưa có phiên đăng nhập nào trên máy để lưu.".into());
             }
             let (files, claude_oauth) = capture_files(home, app)?;
-            if files.values().all(Option::is_none) && claude_oauth.is_none() {
+            if files.values().all(Option::is_none)
+                || (app == "gemini_cli" && !valid_gemini_snapshot(&files))
+            {
                 return Err("Không tìm thấy tệp phiên để lưu.".into());
             }
             let display = if label.trim().is_empty() {
@@ -748,10 +1619,33 @@ pub fn app_accounts_at(
                 label.trim().to_owned()
             };
             let key = if id.trim().is_empty() {
-                slug_id(&display)
+                account_id_for_live(home, &book, app, &display)
             } else {
                 slug_id(id)
             };
+            if app == "codex" {
+                let raw = files
+                    .get("auth.json")
+                    .and_then(Option::as_ref)
+                    .ok_or(CODEX_MISMATCH)?;
+                let live = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
+                    .map_err(|_| CODEX_MISMATCH)?;
+                if key.is_empty()
+                    || Some(raw) != observed.as_ref()
+                    || read_opt(&home.join(".codex/auth.json"))? != observed
+                    || classify_codex_identity(&live) == CodexIdentity::Conflict
+                    || book.apps.get(app).is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|c| c.id == key && !codex_card_matches(c, &live))
+                    })
+                {
+                    return Err(CODEX_MISMATCH.into());
+                }
+            }
+            if key.is_empty() {
+                return Err("Nhãn tài khoản không hợp lệ.".into());
+            }
             let items = book.apps.entry(app.to_owned()).or_default();
             if let Some(existing) = items.iter_mut().find(|a| a.id == key) {
                 existing.label = display;
@@ -761,6 +1655,7 @@ pub fn app_accounts_at(
                 if !plan.is_empty() {
                     existing.plan = plan;
                 }
+                existing.sync_pending = false;
                 existing.files = files;
                 existing.claude_oauth_account = claude_oauth;
                 existing.captured_at = unix_secs();
@@ -787,9 +1682,18 @@ pub fn app_accounts_at(
                 restore_files(home, app, &target.files, &target.claude_oauth_account)
             {
                 restore_files(home, app, &previous, &oauth).map_err(|_| {
-                    "Session rollback failed. Check your saved account before continuing."
+                    "Không khôi phục được phiên cũ. Hãy kiểm tra tài khoản đã lưu trước khi tiếp tục."
                 })?;
                 return Err(error);
+            }
+            // Another client can refresh its own credentials while Orbit is open.
+            // Report a conflict instead of overwriting that newer write or claiming success.
+            let (written, written_oauth) = capture_files(home, app)?;
+            if written.iter().any(|(key, value)| {
+                value.as_ref() != target.files.get(key).and_then(Option::as_ref)
+            }) || written_oauth != target.claude_oauth_account
+            {
+                return Err("Phiên đã thay đổi trong lúc chuyển. Hãy làm mới để kiểm tra tài khoản đang dùng.".into());
             }
             notice = format!(
                 "Đã chuyển sang {} (đã tự động giữ lại phiên tài khoản cũ).",
@@ -799,18 +1703,18 @@ pub fn app_accounts_at(
         "remove" => {
             let key = slug_id(id);
             let (live, label, _) = detect_live(home, app);
-            if live && account_id(&book, app, &label) == key {
-                return Err("Cannot remove the active account.".into());
+            if live && account_id_for_live(home, &book, app, &label) == key {
+                return Err("Không thể gỡ tài khoản đang dùng.".into());
             }
-            let items = book.apps.get_mut(app).ok_or("Account not found.")?;
+            let items = book.apps.get_mut(app).ok_or("Không tìm thấy tài khoản.")?;
             let index = items
                 .iter()
                 .position(|a| a.id == key)
-                .ok_or("Account not found.")?;
+                .ok_or("Không tìm thấy tài khoản.")?;
             let removed = items.remove(index);
             let bin = book.trash.entry(app.to_owned()).or_default();
             if bin.iter().any(|(_, a)| a.id == key) {
-                return Err("A previous copy is still in the recycle bin.".into());
+                return Err("Một bản sao trước đó vẫn còn trong thùng rác.".into());
             }
             bin.push((unix_secs() + 7 * 86400, removed));
             save_book(dir, &book)?;
@@ -818,13 +1722,13 @@ pub fn app_accounts_at(
         "restore" => {
             let items = book.apps.entry(app.to_owned()).or_default();
             if items.iter().any(|a| a.id == id) {
-                return Err("Account already exists. Restore would overwrite it.".into());
+                return Err("Tài khoản đã tồn tại. Khôi phục sẽ ghi đè bản hiện có.".into());
             }
-            let bin = book.trash.get_mut(app).ok_or("Backup expired.")?;
+            let bin = book.trash.get_mut(app).ok_or("Bản sao lưu đã hết hạn.")?;
             let index = bin
                 .iter()
                 .position(|(_, a)| a.id == id)
-                .ok_or("Backup expired.")?;
+                .ok_or("Bản sao lưu đã hết hạn.")?;
             items.push(bin.remove(index).1);
             save_book(dir, &book)?;
         }
@@ -851,29 +1755,36 @@ fn project_dir(path: String) -> R<PathBuf> {
         if matches!(p.kind(), std::path::Prefix::Disk(_)))
         || !Path::new(&path).is_absolute()
     {
-        return Err("Choose an absolute local project folder.".into());
+        return Err("Hãy chọn thư mục dự án cục bộ có đường dẫn tuyệt đối.".into());
     }
-    let project = fs::canonicalize(&path).map_err(|_| "Project folder not found.")?;
+    let project = fs::canonicalize(&path).map_err(|_| "Không tìm thấy thư mục dự án.")?;
     if !project.is_dir()
         || !matches!(project.components().next(), Some(std::path::Component::Prefix(p))
         if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)))
     {
-        return Err("Choose a local folder.".into());
+        return Err("Hãy chọn một thư mục cục bộ.".into());
+    }
+    let text = project.to_string_lossy();
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        if stripped.len() < 260 {
+            return Ok(PathBuf::from(stripped));
+        }
     }
     Ok(project)
 }
+pub(super) fn find_codex_exe() -> Option<PathBuf> {
+    find_cli("codex").filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+}
 async fn codex_binary(dir: &Path) -> R<PathBuf> {
-    let exe = match find_cli("codex")
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
-    {
+    let exe = match find_codex_exe() {
         Some(exe) => exe,
         None => {
             let file = codex_install::path(dir);
             if !tokio::task::spawn_blocking(move || codex_install::verified(&file))
                 .await
-                .map_err(|_| "CLI verification failed.")??
+                .map_err(|_| "Xác minh CLI thất bại.")??
             {
-                return Err("Install the official Codex executable first.".into());
+                return Err("Hãy cài đặt tệp thực thi Codex chính thức trước.".into());
             }
             codex_install::path(dir)
         }
@@ -892,7 +1803,15 @@ fn resume_args(app: &str, id: &str) -> R<Vec<String>> {
         {
             Ok(vec!["--conversation".into(), id.into()])
         }
-        "codex" => Ok(vec!["resume".into()]),
+        "codex" => {
+            if id.is_empty() {
+                Ok(vec!["resume".into()])
+            } else if codex_resume::history::valid(id) {
+                Ok(vec!["resume".into(), id.into()])
+            } else {
+                Err("Invalid app or conversation ID.".into())
+            }
+        }
         "claude_code" | "gemini_cli" => Ok(vec!["--resume".into()]),
         "open" => Ok(vec![]),
         _ => Err("Invalid app or conversation ID.".into()),
@@ -928,6 +1847,579 @@ pub async fn resume_task(app: String, path: String, id: String) -> R<()> {
     Ok(())
 }
 
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ResumeCandidate {
+    pub id: String,
+    pub title: String,
+    pub path: String,
+    pub active: bool,
+    pub updated_at: String,
+}
+
+fn truncate_chars(raw: &str, max: usize) -> String {
+    let cleaned = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>();
+    let mut out = String::new();
+    let mut last_space = false;
+    for ch in cleaned.trim().chars() {
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    if out.chars().count() <= max {
+        out
+    } else {
+        let mut s = out.chars().take(max.saturating_sub(1)).collect::<String>();
+        s.push('…');
+        s
+    }
+}
+
+fn parse_workspace_uri(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let first = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(trimmed)
+            .ok()
+            .and_then(|mut v| v.drain(..).find(|s| !s.trim().is_empty()))
+    } else {
+        Some(trimmed.to_owned())
+    };
+    let Some(uri) = first else {
+        return String::new();
+    };
+    if uri.len() < 8 || !uri[..8].eq_ignore_ascii_case("file:///") {
+        return String::new();
+    }
+    let rest = &uri[8..];
+    let normalized = if rest.len() >= 4
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest[1..4].eq_ignore_ascii_case("%3a")
+    {
+        format!(
+            "file:///{}:{}",
+            (rest.as_bytes()[0] as char).to_ascii_uppercase(),
+            &rest[4..]
+        )
+    } else if rest.len() >= 2
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+    {
+        format!(
+            "file:///{}{}",
+            (rest.as_bytes()[0] as char).to_ascii_uppercase(),
+            &rest[1..]
+        )
+    } else {
+        uri
+    };
+    let Ok(parsed) = reqwest::Url::parse(&normalized) else {
+        return String::new();
+    };
+    if parsed.scheme() != "file" {
+        return String::new();
+    }
+    let Ok(pb) = parsed.to_file_path() else {
+        return String::new();
+    };
+    let mut s = pb.to_string_lossy().into_owned();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_lowercase() && bytes[1] == b':' {
+        s.replace_range(0..1, &(bytes[0] as char).to_ascii_uppercase().to_string());
+    }
+    s
+}
+
+fn open_ro_sqlite(path: &Path) -> R<Option<rusqlite::Connection>> {
+    if !path.is_file() || path.is_symlink() {
+        return Ok(None);
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| "Không đọc được dữ liệu lịch sử cục bộ.".to_owned())?;
+    let _ = conn.busy_timeout(Duration::from_millis(900));
+    Ok(Some(conn))
+}
+
+fn fallback_title(title: &str, path: &str, id: &str) -> String {
+    let t = truncate_chars(title, 80);
+    if !t.is_empty() {
+        return t;
+    }
+    if !path.is_empty() {
+        if let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return truncate_chars(trimmed, 60);
+            }
+        }
+    }
+    id.chars().take(8).collect()
+}
+
+fn scan_agy_candidates(home: &Path) -> R<Vec<ResumeCandidate>> {
+    let db_path = home
+        .join(".gemini")
+        .join("antigravity")
+        .join("conversation_summaries.db");
+    let Some(conn) = open_ro_sqlite(&db_path)? else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT conversation_id,
+                    coalesce(nullif(trim(title),''), nullif(trim(preview),''), ''),
+                    coalesce(workspace_uris,''),
+                    coalesce(status,''),
+                    coalesce(not_fully_idle,0),
+                    coalesce(last_modified_time,'')
+             FROM conversation_summaries
+             WHERE coalesce(parent_conversation_id,'') = ''
+               AND coalesce(killed,0) = 0
+             ORDER BY (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle != 0) DESC,
+                      last_modified_time DESC
+             LIMIT 30",
+        )
+        .map_err(|_| "Không đọc được danh sách cuộc trò chuyện Antigravity.".to_owned())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(|_| "Không đọc được danh sách cuộc trò chuyện Antigravity.".to_owned())?;
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        let (id, raw_title, ws_uris, status, nfi, updated_at) = row;
+        if resume_args("agy", &id).is_err() {
+            continue;
+        }
+        let path = parse_workspace_uri(&ws_uris);
+        let active = status == "CASCADE_RUN_STATUS_RUNNING" || nfi != 0;
+        let title = fallback_title(&raw_title, &path, &id);
+        out.push(ResumeCandidate {
+            id,
+            title,
+            path,
+            active,
+            updated_at,
+        });
+    }
+    Ok(out)
+}
+
+fn scan_codex_candidates(home: &Path) -> R<Vec<ResumeCandidate>> {
+    let codex_home = home.join(".codex");
+    let db_path = codex_home.join("state_5.sqlite");
+    let Some(conn) = open_ro_sqlite(&db_path)? else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT id,
+                    coalesce(nullif(trim(name),''), nullif(trim(title),''), nullif(trim(preview),''), ''),
+                    coalesce(cwd,''),
+                    coalesce(updated_at,0)
+             FROM threads
+             WHERE coalesce(archived,0) = 0
+             ORDER BY updated_at DESC
+             LIMIT 40",
+        )
+        .map_err(|_| "Không đọc được danh sách cuộc trò chuyện Codex.".to_owned())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|_| "Không đọc được danh sách cuộc trò chuyện Codex.".to_owned())?;
+    let mut items: Vec<(bool, i64, ResumeCandidate)> = Vec::new();
+    for row in rows.flatten() {
+        let (id, raw_title, cwd, updated) = row;
+        if !codex_resume::history::valid(&id) {
+            continue;
+        }
+        let active = matches!(codex_resume::platform::held(&codex_home, &id), Ok(true));
+        let path = cwd.trim().to_owned();
+        let title = fallback_title(&raw_title, &path, &id);
+        items.push((
+            active,
+            updated,
+            ResumeCandidate {
+                id,
+                title,
+                path,
+                active,
+                updated_at: updated.to_string(),
+            },
+        ));
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    Ok(items.into_iter().take(30).map(|(_, _, c)| c).collect())
+}
+
+fn scan_opencode_candidates(home: &Path) -> R<Vec<ResumeCandidate>> {
+    let db_path = home
+        .join(".local")
+        .join("share")
+        .join("opencode")
+        .join("opencode.db");
+    let Some(conn) = open_ro_sqlite(&db_path)? else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT id,
+                    coalesce(nullif(trim(title),''), coalesce(slug,''), ''),
+                    coalesce(nullif(trim(directory),''), nullif(trim(path),''), ''),
+                    coalesce(time_busy,0),
+                    coalesce(time_idle,0),
+                    coalesce(time_updated,0)
+             FROM session_v2
+             WHERE coalesce(parent_id,'') = ''
+               AND time_archived IS NULL
+             ORDER BY (coalesce(time_busy,0) > coalesce(time_idle,0) AND coalesce(time_busy,0) > 0) DESC,
+                      time_updated DESC
+             LIMIT 25",
+        )
+        .map_err(|_| "Không đọc được danh sách phiên OpenCode.".to_owned())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(|_| "Không đọc được danh sách phiên OpenCode.".to_owned())?;
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        let (id, raw_title, raw_path, busy, idle, updated) = row;
+        if id.trim().is_empty() {
+            continue;
+        }
+        let active = busy > idle && busy > 0;
+        let path = raw_path.trim().to_owned();
+        let title = fallback_title(&raw_title, &path, &id);
+        out.push(ResumeCandidate {
+            id,
+            title,
+            path,
+            active,
+            updated_at: updated.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn scan_claude_candidates(home: &Path) -> R<Vec<ResumeCandidate>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let hist = home.join(".claude").join("history.jsonl");
+    if !hist.is_file() || hist.is_symlink() {
+        return Ok(Vec::new());
+    }
+    let Ok(mut file) = fs::File::open(&hist) else {
+        return Ok(Vec::new());
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(256 * 1024);
+    let _ = file.seek(SeekFrom::Start(start));
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in text.lines().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let sid = v["sessionId"].as_str().unwrap_or("").trim();
+        let project = v["project"].as_str().unwrap_or("").trim();
+        if sid.is_empty() || !seen.insert(sid.to_owned()) {
+            continue;
+        }
+        let display = v["display"].as_str().unwrap_or("");
+        let title = fallback_title(display, project, sid);
+        let updated_at = v["timestamp"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        out.push(ResumeCandidate {
+            id: sid.to_owned(),
+            title,
+            path: project.to_owned(),
+            active: false,
+            updated_at,
+        });
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn resume_candidates(app: String) -> R<Vec<ResumeCandidate>> {
+    let home = folder("USERPROFILE")?;
+    tokio::task::spawn_blocking(move || match app.as_str() {
+        "agy" => scan_agy_candidates(&home),
+        "codex" => scan_codex_candidates(&home),
+        "open" => scan_opencode_candidates(&home),
+        "claude_code" => scan_claude_candidates(&home),
+        _ => Ok(Vec::new()),
+    })
+    .await
+    .map_err(|_| "Không quét được cuộc trò chuyện cục bộ.".to_owned())?
+}
+
+#[cfg(windows)]
+mod win_folder_dialog {
+    use super::*;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const CLSID_FILE_OPEN_DIALOG: Guid = Guid {
+        data1: 0xDC1C_5A9C,
+        data2: 0xE88A,
+        data3: 0x4DDE,
+        data4: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7],
+    };
+    const IID_IFILE_OPEN_DIALOG: Guid = Guid {
+        data1: 0xD57C_7288,
+        data2: 0xD4AD,
+        data3: 0x4768,
+        data4: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60],
+    };
+    const IID_ISHELL_ITEM: Guid = Guid {
+        data1: 0x4382_6D1E,
+        data2: 0xE718,
+        data3: 0x42EE,
+        data4: [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE],
+    };
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    const FOS_NOCHANGEDIR: u32 = 0x8;
+    const FOS_PICKFOLDERS: u32 = 0x20;
+    const FOS_FORCEFILESYSTEM: u32 = 0x40;
+    const FOS_PATHMUSTEXIST: u32 = 0x800;
+    const SIGDN_FILESYSPATH: u32 = 0x8005_8000;
+    const HRESULT_CANCELLED: i32 = 0x8007_04C7u32 as i32;
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, co_init: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHCreateItemFromParsingName(
+            psz_path: *const u16,
+            pbc: *mut c_void,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    struct ComInit(bool);
+    impl Drop for ComInit {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct ComPtr(*mut c_void);
+    impl ComPtr {
+        unsafe fn vtable_fn(&self, index: usize) -> *const c_void {
+            let vtbl = *(self.0 as *const *const *const c_void);
+            *vtbl.add(index)
+        }
+    }
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let release: extern "system" fn(*mut c_void) -> u32 =
+                        std::mem::transmute(self.vtable_fn(2));
+                    release(self.0);
+                }
+            }
+        }
+    }
+
+    struct CoTaskStr(*mut u16);
+    impl Drop for CoTaskStr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(self.0 as *mut c_void) };
+            }
+        }
+    }
+
+    pub fn open_folder(hwnd: isize, initial: Option<String>) -> R<Option<String>> {
+        unsafe {
+            let hr_init = CoInitializeEx(
+                std::ptr::null_mut(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            );
+            let _com = if hr_init >= 0 {
+                ComInit(true)
+            } else if hr_init == RPC_E_CHANGED_MODE {
+                ComInit(false)
+            } else {
+                return Err("Không khởi tạo được hộp thoại chọn thư mục.".into());
+            };
+
+            let mut raw_dialog: *mut c_void = std::ptr::null_mut();
+            let hr_create = CoCreateInstance(
+                &CLSID_FILE_OPEN_DIALOG,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IFILE_OPEN_DIALOG,
+                &mut raw_dialog,
+            );
+            if hr_create < 0 || raw_dialog.is_null() {
+                return Err("Không mở được hộp thoại chọn thư mục.".into());
+            }
+            let dialog = ComPtr(raw_dialog);
+
+            let get_options: extern "system" fn(*mut c_void, *mut u32) -> i32 =
+                std::mem::transmute(dialog.vtable_fn(10));
+            let set_options: extern "system" fn(*mut c_void, u32) -> i32 =
+                std::mem::transmute(dialog.vtable_fn(9));
+            let mut opts: u32 = 0;
+            let _ = get_options(dialog.0, &mut opts);
+            let wanted =
+                opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+            if set_options(dialog.0, wanted) < 0 {
+                return Err("Không cấu hình được hộp thoại chọn thư mục.".into());
+            }
+
+            if let Some(init) = initial.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let p = Path::new(init);
+                if p.is_dir() {
+                    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+                    let mut raw_init: *mut c_void = std::ptr::null_mut();
+                    let hr_item = SHCreateItemFromParsingName(
+                        wide.as_ptr(),
+                        std::ptr::null_mut(),
+                        &IID_ISHELL_ITEM,
+                        &mut raw_init,
+                    );
+                    if hr_item >= 0 && !raw_init.is_null() {
+                        let init_item = ComPtr(raw_init);
+                        let set_folder: extern "system" fn(*mut c_void, *mut c_void) -> i32 =
+                            std::mem::transmute(dialog.vtable_fn(12));
+                        let _ = set_folder(dialog.0, init_item.0);
+                    }
+                }
+            }
+
+            let show: extern "system" fn(*mut c_void, isize) -> i32 =
+                std::mem::transmute(dialog.vtable_fn(3));
+            let hr_show = show(dialog.0, hwnd);
+            if hr_show == HRESULT_CANCELLED {
+                return Ok(None);
+            }
+            if hr_show < 0 {
+                return Err("Không thể hiển thị hộp thoại chọn thư mục.".into());
+            }
+
+            let get_result: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(dialog.vtable_fn(20));
+            let mut raw_item: *mut c_void = std::ptr::null_mut();
+            if get_result(dialog.0, &mut raw_item) < 0 || raw_item.is_null() {
+                return Ok(None);
+            }
+            let item = ComPtr(raw_item);
+
+            let get_display_name: extern "system" fn(*mut c_void, u32, *mut *mut u16) -> i32 =
+                std::mem::transmute(item.vtable_fn(5));
+            let mut raw_path: *mut u16 = std::ptr::null_mut();
+            if get_display_name(item.0, SIGDN_FILESYSPATH, &mut raw_path) < 0 || raw_path.is_null()
+            {
+                return Ok(None);
+            }
+            let owned_str = CoTaskStr(raw_path);
+            let mut len = 0usize;
+            while *owned_str.0.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(owned_str.0, len);
+            Ok(Some(String::from_utf16_lossy(slice)))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn pick_folder(window: tauri::Window, initial: Option<String>) -> R<Option<String>> {
+    let hwnd = window.hwnd().ok().map(|h| h.0 as isize).unwrap_or(0);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        let res = win_folder_dialog::open_folder(hwnd, initial);
+        #[cfg(not(windows))]
+        let res: R<Option<String>> = {
+            let _ = (hwnd, initial);
+            Ok(None)
+        };
+        let _ = tx.send(res);
+    });
+    rx.await
+        .map_err(|_| "Hộp thoại chọn thư mục đã đóng bất ngờ.".to_owned())?
+}
+
 #[test]
 fn only_resume_explicit_conversations() {
     for bad in ["", "--continue", "a b", "a&b", "../secret"] {
@@ -938,6 +2430,10 @@ fn only_resume_explicit_conversations() {
         ["--conversation", "abc-123"]
     );
     assert_eq!(resume_args("codex", "").unwrap(), ["resume"]);
+    let tid = "11111111-1111-4111-8111-111111111111";
+    assert_eq!(resume_args("codex", tid).unwrap(), ["resume", tid]);
+    assert!(resume_args("codex", "--continue").is_err());
+    assert!(resume_args("codex", "../secret").is_err());
     for app in ["claude_code", "gemini_cli"] {
         assert_eq!(resume_args(app, "").unwrap(), ["--resume"])
     }
@@ -1007,7 +2503,7 @@ pub fn find_cli(app: &str) -> Option<PathBuf> {
                     .map(|d| d.join("npm/claude.cmd"))
                     .filter(|p| p.is_file())
             }),
-        "gemini_cli" => find_in_path(&["gemini.cmd", "gemini.exe"]).or_else(|| {
+        "gemini_cli" => find_in_path(&["gemini.exe", "gemini.cmd"]).or_else(|| {
             roaming
                 .as_ref()
                 .map(|d| d.join("npm/gemini.cmd"))
@@ -1074,7 +2570,10 @@ pub fn terminal_login(app: &str, profile: &str) -> bool {
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
     let mut cmd = if is_cmd {
-        let mut c = Command::new("cmd.exe");
+        let cmd_exe = folder("SystemRoot")
+            .map(|r| r.join(r"System32\cmd.exe"))
+            .unwrap_or_else(|_| PathBuf::from("cmd.exe"));
+        let mut c = Command::new(cmd_exe);
         c.arg("/C").arg(&exe).args(args);
         c
     } else {
@@ -1111,7 +2610,10 @@ async fn run_auto_callback_cli(exe: &Path, home: &Path, app: &str, profile: &str
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
     let mut cmd = if is_cmd {
-        let mut c = tokio::process::Command::new("cmd.exe");
+        let cmd_exe = folder("SystemRoot")
+            .map(|r| r.join(r"System32\cmd.exe"))
+            .unwrap_or_else(|_| PathBuf::from("cmd.exe"));
+        let mut c = tokio::process::Command::new(cmd_exe);
         c.arg("/C").arg(exe).args(args);
         c
     } else {
@@ -1128,6 +2630,9 @@ async fn run_auto_callback_cli(exe: &Path, home: &Path, app: &str, profile: &str
     let mut child = cmd
         .spawn()
         .map_err(|_| "Không khởi chạy được CLI đăng nhập tự động.")?;
+    let _job = child.id().and_then(desktop::KillJob::attach_pid);
+    let login_scope = desktop::begin_login();
+    let gen = login_scope.gen();
 
     let opened = Arc::new(AtomicBool::new(false));
     let stdout = child.stdout.take();
@@ -1158,11 +2663,21 @@ async fn run_auto_callback_cli(exe: &Path, home: &Path, app: &str, profile: &str
         spawn_pump(err, opened.clone(), app.to_owned(), profile.to_owned());
     }
 
-    match tokio::time::timeout(Duration::from_secs(180), child.wait()).await {
-        Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(_) => Err("Quá trình đăng nhập gặp lỗi.".into()),
-        Err(_) => {
+    let deadline = tokio::time::sleep(Duration::from_secs(180));
+    tokio::pin!(deadline);
+    tokio::select! {
+        res = child.wait() => match res {
+            Ok(status) if status.success() => Ok(()),
+            _ => Err("Quá trình đăng nhập gặp lỗi.".into()),
+        },
+        _ = desktop::wait_login_cancelled(gen) => {
             let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err("Đã hủy đăng nhập.".into())
+        }
+        _ = &mut deadline => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             Err("Hết thời gian chờ xác nhận trên Chrome (180s).".into())
         }
     }
@@ -1170,7 +2685,7 @@ async fn run_auto_callback_cli(exe: &Path, home: &Path, app: &str, profile: &str
 
 #[tauri::command]
 pub async fn prepare_codex() -> R<()> {
-    if find_cli("codex").is_some() {
+    if find_codex_exe().is_some() {
         return Ok(());
     }
     let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
@@ -1195,7 +2710,6 @@ pub async fn account_overview() -> R<Value> {
 
 #[tauri::command]
 pub async fn app_accounts(
-    window: tauri::Window,
     app: String,
     op: String,
     id: String,
@@ -1207,14 +2721,16 @@ pub async fn app_accounts(
     if !profile.is_empty() && matches!(op.as_str(), "save_card" | "capture") {
         google::check_profile(&profile)?;
     }
-    let _guard = session_guard(&dir)?;
-    let action = async { app_accounts_at(&home, &dir, &app, &op, &id, &label, &profile) };
-    if op == "switch" {
-        switch_target(&read_book(&dir)?, &app, &id)?;
-        desktop::change(window, &app, action).await
-    } else {
-        action.await
-    }
+    // Manual switches validate the target inside the session lock. Auto Resume
+    // owns its separate idle checks, countdown and desktop lifecycle.
+    let lock = desktop::lock_change()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = lock;
+        let _guard = session_guard(&dir)?;
+        app_accounts_at(&home, &dir, &app, &op, &id, &label, &profile)
+    })
+    .await
+    .map_err(|_| "Cannot update account.")?
 }
 
 #[tauri::command]
@@ -1259,26 +2775,18 @@ fn fresh_login(app: &str, files: &SessionFiles, previous: Option<&SessionFiles>)
 }
 
 #[tauri::command]
-pub async fn app_account_login(
-    window: tauri::Window,
-    app: String,
-    profile: String,
-    label: String,
-) -> R<Value> {
+pub async fn app_account_login(app: String, profile: String, label: String) -> R<Value> {
     google::check_profile(&profile)?;
     google::chrome()?;
     let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
-    let codex = if app == "codex" && find_cli(&app).is_none() {
+    let codex = if app == "codex" && find_codex_exe().is_none() {
         Some(codex_install::install(&dir).await?)
     } else {
         None
     };
+    let _lock = desktop::lock_change()?;
     let _guard = session_guard(&dir)?;
-    if app == "claude" {
-        return login_account(app, profile, label, codex).await;
-    }
-    let provider = app.clone();
-    desktop::change(window, &provider, login_account(app, profile, label, codex)).await
+    login_account(app, profile, label, codex).await
 }
 
 async fn login_account(
@@ -1296,7 +2804,13 @@ async fn login_account(
     let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
 
     // Other providers keep their existing browser fallback.
-    let cli = prepared.or_else(|| find_cli(&app));
+    let cli = prepared.or_else(|| {
+        if app == "codex" {
+            find_codex_exe()
+        } else {
+            find_cli(&app)
+        }
+    });
     if app == "codex" {
         let exe = match cli {
             Some(path) => path,
@@ -1313,6 +2827,9 @@ async fn login_account(
             label.trim().to_owned()
         };
         let key = slug_id(&display);
+        if key.is_empty() {
+            return Err("Nhãn tài khoản không hợp lệ.".into());
+        }
         let items = book.apps.entry(app.clone()).or_default();
         if let Some(ex) = items.iter_mut().find(|a| a.id == key) {
             ex.profile = profile.clone();
@@ -1332,17 +2849,6 @@ async fn login_account(
         };
         return Ok(sanitize_response(&app, &home, &book, msg));
     };
-
-    if app == "claude" {
-        google::browse(&profile, login_web_url(&app))?;
-        let book = read_book(&dir)?;
-        return Ok(sanitize_response(
-            &app,
-            &home,
-            &book,
-            "Đã mở trang đăng nhập Claude trong đúng hồ sơ Chrome đã chọn.",
-        ));
-    }
 
     // Confirm the session store is readable before launching authentication.
     let before_login = read_book(&dir)?;
@@ -1373,17 +2879,31 @@ async fn login_account(
         let mut child = tokio::process::Command::new(helper)
             .arg(format!("--orbit-app-login={app}:{profile}"))
             .current_dir(&home)
+            .kill_on_drop(true)
             .spawn()
             .map_err(|_| "Không mở được cửa sổ đăng nhập CLI.")?;
-        child
-            .wait()
-            .await
-            .map_err(|_| "Không nhận được trạng thái đăng nhập CLI.".to_owned())
-            .and_then(|exit| {
-                exit.success()
-                    .then_some(())
-                    .ok_or_else(|| "Quá trình đăng nhập gặp lỗi.".to_owned())
-            })
+        let _job = child.id().and_then(desktop::KillJob::attach_pid);
+        let login_scope = desktop::begin_login();
+        let gen = login_scope.gen();
+        let deadline = tokio::time::sleep(Duration::from_secs(180));
+        tokio::pin!(deadline);
+        tokio::select! {
+            res = child.wait() => match res {
+                Ok(exit) if exit.success() => Ok(()),
+                Ok(_) => Err("Quá trình đăng nhập gặp lỗi.".to_owned()),
+                Err(_) => Err("Không nhận được trạng thái đăng nhập CLI.".to_owned()),
+            },
+            _ = desktop::wait_login_cancelled(gen) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                Err("Đã hủy đăng nhập.".to_owned())
+            }
+            _ = &mut deadline => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                Err("Hết thời gian chờ xác nhận trên Chrome (180s).".to_owned())
+            }
+        }
     };
 
     let (now_live, detected_label, _) = detect_live(&home, &app);
@@ -1503,4 +3023,203 @@ fn login_requires_new_session_data() {
             assert!(!fresh_login(app, &empty, None));
         }
     }
+}
+
+#[test]
+fn claude_code_missing_creds_preserves_saved_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let dir = tmp.path().join("orbit");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    let oa = json!({"emailAddress":"dev@example.com"});
+    fs::write(
+        home.join(".claude.json"),
+        json!({"oauthAccount": oa}).to_string(),
+    )
+    .unwrap();
+    // Without .credentials.json, Claude Code must NOT be detected as live.
+    assert!(!detect_live(&home, "claude_code").0);
+    let mut book = AppAccountBook::default();
+    book.apps.insert(
+        "claude_code".into(),
+        vec![AppAccount {
+            id: "dev@example.com".into(),
+            label: "dev@example.com".into(),
+            files: SessionFiles::from([(
+                "credentials.json".into(),
+                Some(r#"{"claudeAiOauth":{"accessToken":"keep-me"}}"#.into()),
+            )]),
+            claude_oauth_account: Some(oa),
+            ..Default::default()
+        }],
+    );
+    save_book(&dir, &book).unwrap();
+    preserve_live(&home, &dir, "claude_code", &mut book, Some("other")).unwrap();
+    let loaded = read_book(&dir).unwrap();
+    assert!(loaded.apps["claude_code"][0].files["credentials.json"]
+        .as_deref()
+        .is_some_and(|s| s.contains("keep-me")));
+}
+
+#[test]
+fn slug_id_prevents_vietnamese_collisions_and_empty_ids() {
+    assert_eq!(slug_id("user@example.com"), "user@example.com");
+    assert_ne!(slug_id("Tài"), slug_id("Tôi"));
+    assert!(!slug_id("Ý").is_empty());
+    assert!(!slug_id("!!!").is_empty());
+}
+
+#[test]
+fn account_id_matches_custom_labeled_codex_card() {
+    let mut book = AppAccountBook::default();
+    book.apps.insert(
+        "codex".into(),
+        vec![AppAccount {
+            id: "work".into(),
+            label: "Work".into(),
+            files: SessionFiles::from([(
+                "auth.json".into(),
+                Some(r#"{"email":"work@example.com"}"#.into()),
+            )]),
+            ..Default::default()
+        }],
+    );
+    assert_eq!(account_id(&book, "codex", "work@example.com"), "work");
+}
+
+#[test]
+fn parse_workspace_uri_handles_encoded_windows_and_rejects_invalid() {
+    assert_eq!(
+        parse_workspace_uri(r#"["file:///d%3A/Example%20Workspace/Orbit"]"#),
+        r"D:\Example Workspace\Orbit"
+    );
+    assert_eq!(
+        parse_workspace_uri(r#"["file:///C:/Users/Test/D%E1%BB%B1%20%C3%A1n"]"#),
+        r"C:\Users\Test\Dự án"
+    );
+    assert_eq!(parse_workspace_uri("https://example.com/repo"), "");
+    assert_eq!(parse_workspace_uri(""), "");
+    assert_eq!(parse_workspace_uri("not-a-uri"), "");
+}
+
+#[test]
+fn resume_scanners_prioritize_active_and_filter_noise() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+
+    // Antigravity scanner
+    let agy_dir = home.join(".gemini").join("antigravity");
+    fs::create_dir_all(&agy_dir).unwrap();
+    let adb = rusqlite::Connection::open(agy_dir.join("conversation_summaries.db")).unwrap();
+    adb.execute_batch(
+        "CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            preview TEXT NOT NULL DEFAULT '',
+            workspace_uris TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '',
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            not_fully_idle INTEGER NOT NULL DEFAULT 0,
+            killed INTEGER NOT NULL DEFAULT 0,
+            last_modified_time TEXT NOT NULL DEFAULT ''
+        );",
+    )
+    .unwrap();
+    adb.execute(
+        "INSERT INTO conversation_summaries VALUES ('11111111-1111-4111-8111-111111111111','Idle newer','','[\"file:///d%3A/ProjA\"]','CASCADE_RUN_STATUS_IDLE','',0,0,'2026-12-30 15:00:00+00:00')",
+        [],
+    )
+    .unwrap();
+    adb.execute(
+        "INSERT INTO conversation_summaries VALUES ('22222222-2222-4222-8222-222222222222','Active task','','[\"file:///d%3A/My%20App\"]','CASCADE_RUN_STATUS_RUNNING','',1,0,'2026-12-30 14:00:00+00:00')",
+        [],
+    )
+    .unwrap();
+    adb.execute(
+        "INSERT INTO conversation_summaries VALUES ('33333333-3333-4333-8333-333333333333','Subagent','','','CASCADE_RUN_STATUS_RUNNING','22222222-2222-4222-8222-222222222222',1,0,'2026-12-30 16:00:00+00:00')",
+        [],
+    )
+    .unwrap();
+    adb.execute(
+        "INSERT INTO conversation_summaries VALUES ('44444444-4444-4444-8444-444444444444','Killed','','','CASCADE_RUN_STATUS_IDLE','',0,1,'2026-12-30 17:00:00+00:00')",
+        [],
+    )
+    .unwrap();
+    drop(adb);
+    let agy_items = scan_agy_candidates(home).unwrap();
+    assert_eq!(agy_items.len(), 2);
+    assert_eq!(agy_items[0].title, "Active task");
+    assert!(agy_items[0].active);
+    assert_eq!(agy_items[0].path, r"D:\My App");
+    assert_eq!(agy_items[1].title, "Idle newer");
+    assert!(!agy_items[1].active);
+
+    // Codex scanner
+    let codex_dir = home.join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let cdb = rusqlite::Connection::open(codex_dir.join("state_5.sqlite")).unwrap();
+    cdb.execute_batch(
+        "CREATE TABLE threads (
+            id TEXT PRIMARY KEY,
+            name TEXT,
+            title TEXT,
+            preview TEXT,
+            cwd TEXT,
+            archived INTEGER,
+            updated_at INTEGER
+        );",
+    )
+    .unwrap();
+    cdb.execute(
+        "INSERT INTO threads VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','','Fallback title','','D:\\Code\\App',0,200)",
+        [],
+    )
+    .unwrap();
+    cdb.execute(
+        "INSERT INTO threads VALUES ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','Archived','Old','','D:\\Code\\Old',1,300)",
+        [],
+    )
+    .unwrap();
+    drop(cdb);
+    let codex_items = scan_codex_candidates(home).unwrap();
+    assert_eq!(codex_items.len(), 1);
+    assert_eq!(codex_items[0].title, "Fallback title");
+    assert_eq!(codex_items[0].path, r"D:\Code\App");
+
+    // OpenCode scanner
+    let oc_dir = home.join(".local").join("share").join("opencode");
+    fs::create_dir_all(&oc_dir).unwrap();
+    let odb = rusqlite::Connection::open(oc_dir.join("opencode.db")).unwrap();
+    odb.execute_batch(
+        "CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY,
+            parent_id TEXT,
+            title TEXT,
+            slug TEXT,
+            directory TEXT,
+            path TEXT,
+            time_busy INTEGER,
+            time_idle INTEGER,
+            time_updated INTEGER,
+            time_archived INTEGER
+        );",
+    )
+    .unwrap();
+    odb.execute(
+        "INSERT INTO session_v2 VALUES ('ses-idle','','Idle session','s1','D:\\OC\\A','',10,20,500,NULL)",
+        [],
+    )
+    .unwrap();
+    odb.execute(
+        "INSERT INTO session_v2 VALUES ('ses-busy','','Busy session','s2','D:\\OC\\B','',100,20,400,NULL)",
+        [],
+    )
+    .unwrap();
+    drop(odb);
+    let oc_items = scan_opencode_candidates(home).unwrap();
+    assert_eq!(oc_items.len(), 2);
+    assert_eq!(oc_items[0].id, "ses-busy");
+    assert!(oc_items[0].active);
+    assert_eq!(oc_items[0].path, r"D:\OC\B");
 }

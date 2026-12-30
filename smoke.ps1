@@ -1,29 +1,39 @@
 ﻿param([string]$Build='release')
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
-$base=Join-Path $env:TEMP ('opencode\orbit-sample-'+[guid]::NewGuid())
-[void][IO.Directory]::CreateDirectory($base)
-[void][IO.Directory]::CreateDirectory((Join-Path $base 'Google\Chrome\User Data\Profile 8'))
-$info=New-Object Diagnostics.ProcessStartInfo
-$info.FileName=Join-Path $PSScriptRoot "src-tauri\target\$Build\orbit.exe"
-$info.UseShellExecute=$false
-$info.EnvironmentVariables['USERPROFILE']=$base
-$info.EnvironmentVariables['LOCALAPPDATA']=$base
-$info.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER']=Join-Path $base 'WebView2'
-$info.EnvironmentVariables['ORBIT_NO_WINCRED']='1'
-$info.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']='--force-renderer-accessibility'
-$process=[Diagnostics.Process]::Start($info)
+$base=Join-Path $env:TEMP ('orbit-smoke-'+[guid]::NewGuid())
+$process=$null
 try {
+ [void][IO.Directory]::CreateDirectory($base)
+ [void][IO.Directory]::CreateDirectory((Join-Path $base 'Google\Chrome\User Data\Profile 8'))
+ [void][IO.Directory]::CreateDirectory((Join-Path $base 'Roaming'))
+ [void][IO.Directory]::CreateDirectory((Join-Path $base 'Temp'))
+ $info=New-Object Diagnostics.ProcessStartInfo
+ $info.FileName=Join-Path $PSScriptRoot "src-tauri\target\$Build\orbit.exe"
+ $info.UseShellExecute=$false
+ $info.EnvironmentVariables['USERPROFILE']=$base
+ $info.EnvironmentVariables['HOME']=$base
+ $info.EnvironmentVariables['LOCALAPPDATA']=$base
+ $info.EnvironmentVariables['APPDATA']=Join-Path $base 'Roaming'
+ $info.EnvironmentVariables['TEMP']=Join-Path $base 'Temp'
+ $info.EnvironmentVariables['TMP']=Join-Path $base 'Temp'
+ $info.EnvironmentVariables['CODEX_HOME']=Join-Path $base '.codex'
+ $info.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER']=Join-Path $base 'WebView2'
+ $info.EnvironmentVariables['ORBIT_NO_WINCRED']='1'
+ $info.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']='--force-renderer-accessibility'
+ $process=[Diagnostics.Process]::Start($info)
  [void]$process.WaitForInputIdle(10000)
- $timer=[Diagnostics.Stopwatch]::StartNew()
- function FindControl($pattern){
-  while($timer.Elapsed.TotalSeconds -lt 30){
+ function FindControl($pattern,$seconds=20){
+  $timer=[Diagnostics.Stopwatch]::StartNew()
+  while($timer.Elapsed.TotalSeconds -lt $seconds){
    $process.Refresh()
    if($process.HasExited){throw 'App closed'}
    if($process.MainWindowHandle -eq 0){Start-Sleep -Milliseconds 100; continue}
-   $window=[Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
-   $controls=$window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
-   foreach($c in $controls){if($c.Current.IsEnabled -and $c.Current.Name -match $pattern){return $c}}
+   try {
+    $window=[Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+    $controls=$window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+    foreach($c in $controls){if($c.Current.IsEnabled -and $c.Current.Name -match $pattern){return $c}}
+   } catch [Windows.Automation.ElementNotAvailableException] {}
    Start-Sleep -Milliseconds 120
   }
   throw "Missing $pattern"
@@ -39,9 +49,11 @@ try {
    $process.Refresh()
    if($process.HasExited){throw 'App closed'}
    if($process.MainWindowHandle -ne 0){
-    $window=[Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
-    $controls=$window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
-    foreach($c in $controls){if($c.Current.IsEnabled -and $c.Current.Name -match $pattern){throw "Unexpected $pattern in current tab"}}
+    try {
+     $window=[Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+     $controls=$window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+     foreach($c in $controls){if($c.Current.IsEnabled -and $c.Current.Name -match $pattern){throw "Unexpected $pattern in current tab"}}
+    } catch [Windows.Automation.ElementNotAvailableException] {}
    }
    Start-Sleep -Milliseconds 100
   }
@@ -86,6 +98,12 @@ try {
  'Smoke OK'
 } finally {
  if($process -and !$process.HasExited){[void]$process.CloseMainWindow(); [void]$process.WaitForExit(5000)}
- if($process -and !$process.HasExited){$process.Kill()}
- if(Test-Path $base){Remove-Item -Path $base -Recurse -Force -ErrorAction SilentlyContinue}
+ if($process -and !$process.HasExited){$process.Kill(); [void]$process.WaitForExit(5000)}
+ if(Test-Path $base){
+  for($i=0;$i -lt 5 -and (Test-Path $base);$i++){
+   Remove-Item -Path $base -Recurse -Force -ErrorAction SilentlyContinue
+   if(Test-Path $base){Start-Sleep -Milliseconds 300}
+  }
+  if(Test-Path $base){Write-Warning "Could not remove temporary directory: $base"}
+ }
 }

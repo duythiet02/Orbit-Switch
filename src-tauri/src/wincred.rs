@@ -2,7 +2,7 @@
 //! Only captures, restores, and deletes opaque credential blobs without inspecting or logging secrets.
 use super::R;
 use serde::{Deserialize, Serialize};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use windows_sys::Win32::Security::Credentials::{
     CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
     CRED_TYPE_GENERIC,
@@ -14,7 +14,7 @@ const AGY_TARGETS: &[&str] = &[
     "antigravity-auth",
 ];
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct CredBlob {
     pub target: String,
     #[serde(default)]
@@ -103,6 +103,9 @@ pub fn restore_agy_creds(entries: &[CredBlob]) -> R<()> {
         if entry.blob.is_empty() {
             return Err("Dữ liệu phiên trống.".into());
         }
+        if entry.blob.len() > 2560 {
+            return Err("Kích thước phiên vượt giới hạn.".into());
+        }
         let mut target_w = to_wide(&entry.target);
         let mut user_w = to_wide(&entry.user_name);
         let mut blob_buf = entry.blob.clone();
@@ -110,10 +113,10 @@ pub fn restore_agy_creds(entries: &[CredBlob]) -> R<()> {
             .len()
             .try_into()
             .map_err(|_| "Kích thước phiên vượt giới hạn.")?;
-        let persist = if entry.persist == 0 {
-            CRED_PERSIST_LOCAL_MACHINE
-        } else {
-            entry.persist
+        let persist = match entry.persist {
+            0 => CRED_PERSIST_LOCAL_MACHINE,
+            1..=3 => entry.persist,
+            _ => return Err("Chế độ lưu Windows Credential Manager không hợp lệ.".into()),
         };
         let cred = CREDENTIALW {
             Flags: 0,
@@ -137,7 +140,9 @@ pub fn restore_agy_creds(entries: &[CredBlob]) -> R<()> {
             },
         };
         let ok = unsafe { CredWriteW(&cred, 0) };
-        let _ = null::<u8>();
+        for b in &mut blob_buf {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
         if ok == 0 {
             return Err("Không ghi được phiên vào Windows Credential Manager.".into());
         }

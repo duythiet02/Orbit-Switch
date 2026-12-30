@@ -123,7 +123,15 @@ async fn install(dir: &Path, progress: Option<&LoginChannel>) -> R<PathBuf> {
         drop(input);
         validate(size, hash)?;
         tmp.as_file().sync_all().map_err(|_| DISK)?;
-        tmp.persist_noclobber(&dest).map_err(|_| DISK)?;
+        if let Err(err) = tmp.persist_noclobber(&dest) {
+            let mut h = Sha512::new();
+            let mut f = fs::File::open(&dest).map_err(|_| DISK)?;
+            let sz = std::io::copy(&mut f, &mut h).map_err(|_| DISK)?;
+            drop(f);
+            if validate(sz, h).is_err() {
+                err.file.persist(&dest).map_err(|_| DISK)?;
+            }
+        }
         Ok(dest)
     })
     .await

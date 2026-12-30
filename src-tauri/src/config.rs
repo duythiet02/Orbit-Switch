@@ -3,7 +3,20 @@ use toml_edit::{value, DocumentMut, Table};
 
 const CID: &str = "18b75231-1ec1-431e-b238-d067ef50091f";
 
-pub fn paths(app: &str, home: &Path, local: &Path) -> R<Vec<PathBuf>> {
+pub fn claude_desktop_base(local: &Path, roaming: &Path) -> PathBuf {
+    let msix = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming");
+    if roaming.join("Claude/claude_desktop_config.json").exists() {
+        roaming.to_owned()
+    } else if msix.join("Claude/claude_desktop_config.json").exists() {
+        msix
+    } else if local.join("Claude/claude_desktop_config.json").exists() {
+        local.to_owned()
+    } else {
+        roaming.to_owned()
+    }
+}
+
+pub fn paths(app: &str, home: &Path, local: &Path, roaming: &Path) -> R<Vec<PathBuf>> {
     Ok(match app {
         "agy" => vec![home.join(".gemini/config/config.json")],
         "claude_code" => vec![home.join(".claude/settings.json")],
@@ -13,14 +26,7 @@ pub fn paths(app: &str, home: &Path, local: &Path) -> R<Vec<PathBuf>> {
             home.join(".gemini/.env"),
         ],
         "claude" => {
-            let msix = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming");
-            let base = if msix.join("Claude/claude_desktop_config.json").exists()
-                && !local.join("Claude/claude_desktop_config.json").exists()
-            {
-                msix
-            } else {
-                local.to_owned()
-            };
+            let base = claude_desktop_base(local, roaming);
             let lib = base.join("Claude-3p/configLibrary");
             vec![
                 lib.join(format!("{CID}.json")),
@@ -34,16 +40,8 @@ pub fn paths(app: &str, home: &Path, local: &Path) -> R<Vec<PathBuf>> {
     })
 }
 
-pub fn claude_desktop_config_path(local: &Path) -> PathBuf {
-    let msix = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming");
-    let base = if msix.join("Claude/claude_desktop_config.json").exists()
-        && !local.join("Claude/claude_desktop_config.json").exists()
-    {
-        msix
-    } else {
-        local.to_owned()
-    };
-    base.join("Claude/claude_desktop_config.json")
+pub fn claude_desktop_config_path(local: &Path, roaming: &Path) -> PathBuf {
+    claude_desktop_base(local, roaming).join("Claude/claude_desktop_config.json")
 }
 
 pub fn has_opencode_jsonc(home: &Path) -> bool {
@@ -161,6 +159,7 @@ pub fn text(v: Value) -> Option<String> {
 pub fn toml(f: &Option<String>) -> R<DocumentMut> {
     f.as_deref()
         .unwrap_or("")
+        .trim_start_matches('\u{feff}')
         .parse()
         .map_err(|_| "Không đọc được TOML của Codex".into())
 }
@@ -171,9 +170,25 @@ pub fn root(url: &str) -> &str {
         .unwrap_or(url.trim_end_matches('/'))
 }
 
+fn quote_env_value(v: &str) -> String {
+    if v.chars()
+        .any(|c| c.is_whitespace() || matches!(c, '#' | '"' | '\''))
+    {
+        let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        v.to_owned()
+    }
+}
+
 pub fn parse_env(raw: &Option<String>) -> std::collections::BTreeMap<String, String> {
     let mut map = std::collections::BTreeMap::new();
-    for line in raw.as_deref().unwrap_or("").lines() {
+    for line in raw
+        .as_deref()
+        .unwrap_or("")
+        .trim_start_matches('\u{feff}')
+        .lines()
+    {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -200,7 +215,12 @@ pub fn upsert_env(raw: &Option<String>, updates: &[(&str, Option<&str>)]) -> Opt
     let mut seen = std::collections::HashSet::new();
     let original_exists = raw.is_some();
 
-    for line in raw.as_deref().unwrap_or("").lines() {
+    for line in raw
+        .as_deref()
+        .unwrap_or("")
+        .trim_start_matches('\u{feff}')
+        .lines()
+    {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             lines.push(line.to_owned());
@@ -210,9 +230,10 @@ pub fn upsert_env(raw: &Option<String>, updates: &[(&str, Option<&str>)]) -> Opt
         if let Some((k, _)) = body.split_once('=') {
             let key = k.trim();
             if let Some((_, val)) = updates.iter().find(|(uk, _)| *uk == key) {
-                seen.insert(key.to_owned());
-                if let Some(v) = val {
-                    lines.push(format!("{key}={v}"));
+                if seen.insert(key.to_owned()) {
+                    if let Some(v) = val {
+                        lines.push(format!("{key}={}", quote_env_value(v)));
+                    }
                 }
                 continue;
             }
@@ -223,7 +244,7 @@ pub fn upsert_env(raw: &Option<String>, updates: &[(&str, Option<&str>)]) -> Opt
     for (key, val) in updates {
         if !seen.contains(*key) {
             if let Some(v) = val {
-                lines.push(format!("{key}={v}"));
+                lines.push(format!("{key}={}", quote_env_value(v)));
             }
         }
     }
@@ -370,7 +391,10 @@ pub fn status(app: &str, f: &Files) -> R<Value> {
         "claude_code" => {
             let env = &v["env"];
             let url = env["ANTHROPIC_BASE_URL"].as_str().unwrap_or("");
-            let token = env["ANTHROPIC_AUTH_TOKEN"].as_str().unwrap_or("");
+            let token = env["ANTHROPIC_AUTH_TOKEN"]
+                .as_str()
+                .or_else(|| env["ANTHROPIC_API_KEY"].as_str())
+                .unwrap_or("");
             let official = url.is_empty();
             let router = !official && looks_like_router(url, token);
             let mode = if official {
@@ -418,7 +442,7 @@ pub fn status(app: &str, f: &Files) -> R<Value> {
                 "model": if ours && !official { model.as_str().or(model["name"].as_str()) } else { None },
             })
         }
-        _ => {
+        "open" => {
             let model_str = v["model"].as_str().unwrap_or("");
             let active = model_str
                 .strip_prefix("orbit-")
@@ -437,6 +461,7 @@ pub fn status(app: &str, f: &Files) -> R<Value> {
                 "official": active.is_none() && !is_router,
             })
         }
+        _ => return Err("Ứng dụng không hợp lệ".into()),
     })
 }
 
@@ -533,12 +558,19 @@ pub fn project(app: &str, old: &Files, p: Option<&Profile>) -> R<Files> {
                     .as_object_mut()
                     .ok_or("Trường env trong settings.json không phải object")?;
                 env_obj.insert("ANTHROPIC_BASE_URL".into(), json!(root(&p.url)));
-                env_obj.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(p.key));
+                if p.vendor == "Anthropic" {
+                    env_obj.insert("ANTHROPIC_API_KEY".into(), json!(p.key));
+                    env_obj.remove("ANTHROPIC_AUTH_TOKEN");
+                } else {
+                    env_obj.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(p.key));
+                    env_obj.remove("ANTHROPIC_API_KEY");
+                }
                 env_obj.insert("ANTHROPIC_MODEL".into(), json!(p.model));
             } else if let Some(env_obj) = obj.get_mut("env").and_then(Value::as_object_mut) {
                 for k in [
                     "ANTHROPIC_BASE_URL",
                     "ANTHROPIC_AUTH_TOKEN",
+                    "ANTHROPIC_API_KEY",
                     "ANTHROPIC_MODEL",
                     "ANTHROPIC_DEFAULT_SONNET_MODEL",
                     "ANTHROPIC_DEFAULT_HAIKU_MODEL",
@@ -655,6 +687,9 @@ pub fn project(app: &str, old: &Files, p: Option<&Profile>) -> R<Files> {
         }
         "claude" => {
             for i in [2, 3] {
+                if p.is_none() && old[i].is_none() {
+                    continue;
+                }
                 let mut d = doc(&old[i])?;
                 d["deploymentMode"] = json!(if p.is_some() { "3p" } else { "1p" });
                 next[i] = text(d);

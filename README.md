@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="mark.png" width="96" height="96" alt="Orbit Switch logo">
+  <img src="docs/images/logo.png" width="96" height="96" alt="Orbit Switch logo">
   <h1>Orbit Switch</h1>
   <p>Switch accounts, check quotas, and route API requests across six AI coding tools on Windows.</p>
   <p>
@@ -7,8 +7,8 @@
     <a href="https://github.com/duythiet02/Orbit-Switch/stargazers"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/stars.svg" height="32" alt="GitHub stars"></a>
     <a href="https://github.com/duythiet02/Orbit-Switch/forks"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/forks.svg" height="32" alt="GitHub forks"></a>
   </p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.8/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.8">v0.6.8 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.10/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.10">v0.6.10 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
   <p><a href="https://duythiet02.github.io/Orbit-Switch/">Website</a> · <a href="docs/images/tour.gif">Screenshot tour</a></p>
 </div>
 
@@ -18,25 +18,27 @@
 
 ## Get started
 
-1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.8/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
+1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.10/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
 2. Select an app in the sidebar. Use **Accounts** to manage sign-ins or **Add API** to configure a provider.
 3. Choose a compatible connection and select **Apply**. For automatic failover, start **Local Router** and add a fallback step.
 
 Orbit opens in English by default. Choose Vietnamese under **Settings & backup** to switch languages. Orbit remembers your choice.
 
-### New in v0.6.8 · Smart Safe Switch
+### New in v0.6.10 · Account recovery and safer switching
 
-Orbit checks for known Windows apps and CLI processes before replacing a saved session. If the tool is running, Orbit keeps the current session in place. Finish or save your work, exit the tool and retry. If you enabled Antigravity auto-switch, Orbit checks again on a scheduled refresh.
+- **Session protection.** Codex checks workspace identity before replacing a saved session. Orbit retries pending credential updates when the account list refreshes. Google sign-in confirms the new snapshot before reporting it as saved.
+- **Local Router OAuth Account Pool.** Opt in to **Codex OAuth Pool** or **Gemini CLI OAuth Pool** (or add `oauth:codex` / `oauth:gemini_cli` / individual saved accounts to Combo steps). Requests routed through Local Router use single-flight token refresh, quota reserve filtering, structured 429 vs. rate-limit classification with server reset timestamps, **Cache-first** grace retries, **By API key** / **By session** affinity, adaptive-TTFT **Stream Peek** before committing SSE headers, streaming token usage tracking, and `/backend-api/codex/responses` + `/v1/responses/compact` + `/orbit/status` endpoints.
+- **Antigravity CLI switching.** Automatic changes wait for Antigravity and its CLI to close by default. The optional CLI switch can proceed with a verified Desktop window open only when no worker is detected. Orbit leaves running workers alone. Desktop may need to be reopened to pick up a change.
+- **Codex Smart Auto Resume (Auto Pool &amp; global countdown).** Watch a single thread or enable continuous **Auto Pool** monitoring across actively held local Codex Desktop threads. Per-task recovery chains persist across restarts to avoid account ping-pong and reset automatically when the user starts a new turn. A global countdown banner (also reachable when a modal is open) offers **Switch now**, **Wait until idle**, and **Cancel** before closing Codex Desktop, backed by atomic multi-process receipts (`persist_noclobber`), crash recovery for stale pre-close claims, and synchronous durable cancellation records.
+- **Cancel OAuth sign-in** adds a **Cancel** / **Cancel sign-in** button while waiting for Chrome confirmation, aborting the helper and preserving the previous saved session.
 
-Open **Smart Safe Switch → Resume a task** to return to a saved conversation in the original trusted project folder. Antigravity requires a conversation ID. Claude Desktop uses its own history. The new account must have access to the conversation.
-
-Orbit cannot transfer a running task between accounts. Remote jobs, WSL and custom launchers may be invisible to the process check.
+Continuing a conversation with a backup account shares its context with that account. Choose accounts authorized for the work. Orbit cannot transfer an unproxied live task between accounts unless the app supports restarting or continuing the session. Remote jobs, WSL, custom launchers, and Codex Desktop real-world continuation remain subject to each app's runtime constraints.
 
 ### Account management
 
 - **Dashboard.** Search accounts across all six tools and check supported quotas without switching sessions. Inactive Antigravity accounts show their last recorded readings. Press **Ctrl + Shift + H** in Orbit to hide account identities.
 - **Faster sign-in.** Open the selected Chrome profile with **Web sign-in only** to leave the CLI session unchanged. For Codex, you can download and verify the CLI before starting a CLI sign-in.
-- **Account tools.** Press **Ctrl + Shift + K** for groups, forecasts and optional Windows alerts. Background switching requires a quota threshold, background refresh and a separate opt-in. Orbit defers the switch while Antigravity or its CLI is running.
+- **Account tools.** Press **Ctrl + Shift + K** for groups, forecasts and optional Windows alerts. Background switching requires a quota threshold, background refresh and a separate opt-in. By default, Orbit waits until Antigravity and its CLI have closed.
 - **Recovery.** Restore removed cards from each platform’s seven-day recycle bin without activating them. Orbit also keeps an encrypted recovery index for Google accounts.
 - **Routing and projects.** Choose ordered fallback, round robin, session affinity or low latency. Launch Codex CLI with separate profiles for trusted local project folders.
 
@@ -44,10 +46,12 @@ Orbit cannot transfer a running task between accounts. Remote jobs, WSL and cust
 
 **Antigravity setup** — Sign in to Antigravity with your linked Chrome profile. If Orbit cannot find the CLI, it downloads the Windows x64 binary directly from Google (about 320 MB), verifies its SHA-512 digest, and continues automatically. Switching to a saved session also triggers setup if needed.
 
-**Upgrading to v0.6.8** — On v0.6.6 or v0.6.7, approve the update and Orbit will restart automatically. On v0.6.2–v0.6.5, click the version in the sidebar, select **Update Orbit**, then close and reopen Orbit manually. On v0.6.1 or earlier, download the executable above. Orbit checks GitHub at startup and every six hours, waits for your approval and verifies the SHA-256 digest before installing.
+**Upgrading to v0.6.10** — On v0.6.6–v0.6.9, approve the update and Orbit will restart automatically. On v0.6.2–v0.6.5, click the version in the sidebar, select **Update Orbit**, then close and reopen Orbit manually. On v0.6.1 or earlier, download the executable above. Orbit checks GitHub at startup and every six hours, waits for your approval and verifies the SHA-256 digest before installing. Optional Authenticode signature enforcement can be enabled at build time with `ORBIT_REQUIRE_SIGNED_UPDATES=1`.
 
 <details>
 <summary>Verify the unsigned Windows executable</summary>
+
+This build has no publisher signature. [Microsoft Defender SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) may display a warning. A matching hash confirms the file matches this release. Follow your organization's security policy if Windows blocks the file.
 
 Run this command in PowerShell from the download folder and compare the result with the SHA-256 digest below.
 
@@ -55,7 +59,7 @@ Run this command in PowerShell from the download folder and compare the result w
 (Get-FileHash .\Orbit.exe -Algorithm SHA256).Hash
 ```
 
-`26E088C51A4B1876751875D1FDAAD1ECA39C461A40A51912F5E5FD06F5471BA4`
+`FCFEC3B0A262BDFFE5A7E09678C48096B120DF715C17D9024FA4D914340B166A`
 
 </details>
 
@@ -93,7 +97,7 @@ Run this command in PowerShell from the download folder and compare the result w
 
 ## Account limits
 
-Open **Accounts** for an app. The meters show what is **left**. Select **Refresh** to check again. Orbit checks saved Codex, Gemini CLI and supported OpenCode accounts when the panel opens and every five minutes while it stays open. Requests use the saved session or provider key with its corresponding service. If access has expired, sign in again. A missing reading does not mean zero.
+Open **Accounts** for an app. The meters show what is **left**. Select **Refresh** to check again. Orbit checks saved Codex, Gemini CLI and supported OpenCode accounts when the panel opens and every two minutes while it stays open (every 45 seconds when Antigravity quota drops to 20% or lower). Requests use the saved session or provider key with its corresponding service. If access has expired, sign in again. A missing reading does not mean zero.
 
 - **Codex** shows ChatGPT usage windows, resets and available credits. If the CLI is missing, the first Chrome sign-in downloads the official Windows x64 CLI (about 393 MiB) into Orbit’s local folder and verifies its SHA-256 before use.
 - **Claude Code** uses the [Claude Code status line](https://code.claude.com/docs/en/statusline). Select **Enable sync**, restart Claude Code and use it normally. This optional setting adds a command pointing to Orbit.exe in `~/.claude/settings.json`. Existing status lines are preserved. Disable sync before moving Orbit.exe. Orbit stores the latest reported limits locally and displays the observation time. An expired window is omitted.
@@ -121,6 +125,7 @@ Install Rust with the MSVC toolchain, Visual Studio C++ Build Tools, WebView2 Ru
 
 ```powershell
 npm ci
+npm test
 npm run build
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
@@ -132,9 +137,16 @@ powershell.exe -NoProfile -File .\login-smoke.ps1 -Build release
 powershell.exe -NoProfile -File .\accounts-smoke.ps1 -Build release
 ```
 
+Use <code>package.ps1 -Stage</code> to package into <code>src-tauri/target/package</code> while your existing copy runs. To sign a release, set <code>ORBIT_SIGN_CERT_SHA1</code> to the thumbprint of your trusted code-signing certificate in the current user's Personal store. Windows SDK SignTool signs with SHA-256 and requests a timestamp. Packaging stops on certificate, timestamp, or signature failure. Keep private keys outside the repository.
+
 The Tauri build remaps local Rust source paths to `/build`. Running `cargo build` directly bypasses that configuration. The packaging script checks for local paths before replacing the executable.
 
-The three ignored tests require a release build, a signed-in CLI, and an active Orbit account. Run them separately with `cargo test --manifest-path src-tauri/Cargo.toml --locked -- --ignored --test-threads=1`.
+There are nine ignored Rust tests grouped by prerequisite:
+- **Download tests (2):** `accounts::codex_install::isolated_install_login` (~393 MiB), `google::cli_install::isolated_download` (~320 MiB).
+- **Local CLI / fixture tests (3):** `accounts::codex_login::codex_login_url_without_browser`, `accounts::codex_quota::isolated_codex_quota`, `accounts::codex_resume::platform::native::isolated_resume_window` (run via `tests/codex-resume-ui.ps1` or `tests/codex-resume-smoke.py`).
+- **Live account / network tests (4):** `google::live_quota_read_only`, `google::live_unlabelled_quota`, `google::live_verified_tier`, `updates::tests::live_github_metadata`.
+
+Select only the tests whose prerequisites you have. Some use your active account. The full command is `cargo test --manifest-path src-tauri/Cargo.toml --locked -- --ignored --test-threads=1` (or pass a specific test name filter).
 
 After packaging, `cargo clean --manifest-path src-tauri/Cargo.toml` removes Rust build artifacts. The next build recompiles dependencies.
 

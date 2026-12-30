@@ -356,7 +356,7 @@ export const isLoopbackUrl = (url = "") => {
 /**
  * Reference USD / 1M token prices: [input, output, cacheRead, cacheWrite]
  */
-export const DEFAULT_MODEL_PRICES = {
+const DEFAULT_MODEL_PRICES = {
   "gemini-2.5-pro": [1.25, 10, 0.31, 0],
   "gemini-2.5-flash": [0.3, 2.5, 0.075, 0],
   "gemini-2.0-flash": [0.1, 0.4, 0.025, 0],

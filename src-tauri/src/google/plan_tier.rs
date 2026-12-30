@@ -58,7 +58,7 @@ fn verified(message: &str, email: &str) -> Option<&'static str> {
 
 // agy needs a real console, not redirected stdin/stdout. Give it a private
 // invisible console and bind only this probe's process tree to a kill-on-close job.
-fn launch(exe: &Path, cwd: &Path) -> io::Result<OwnedHandle> {
+fn launch(exe: &Path, cwd: &Path) -> io::Result<(OwnedHandle, OwnedHandle)> {
     let wide = |path: &Path| {
         path.as_os_str()
             .encode_wide()
@@ -119,7 +119,7 @@ fn launch(exe: &Path, cwd: &Path) -> io::Result<OwnedHandle> {
         if ResumeThread(thread.as_raw_handle()) == u32::MAX {
             return Err(io::Error::last_os_error());
         }
-        Ok(job)
+        Ok((job, process))
     }
 }
 
@@ -135,7 +135,7 @@ async fn probe(exe: &Path, helper: &Path, email: &str) -> io::Result<Option<&'st
         .ok_or(io::ErrorKind::InvalidData)?;
     let helper = helper
         .to_str()
-        .filter(|s| !s.contains(['%', '!', '"', '\r', '\n']))
+        .filter(|s| !s.contains(['%', '!', '"', '$', '`', '\r', '\n']))
         .ok_or(io::ErrorKind::InvalidInput)?;
     let settings = json!({"statusLine":{"type":"command",
         "command":format!(r#""{helper}" --orbit-plan-report={id}"#)}});
@@ -143,8 +143,27 @@ async fn probe(exe: &Path, helper: &Path, email: &str) -> io::Result<Option<&'st
     let pipe = ServerOptions::new()
         .first_pipe_instance(true)
         .reject_remote_clients(true)
+        .access_outbound(false)
         .create(pipe_name(id))?;
-    let _job = launch(exe, dir.path())?;
+    let (job, process) = launch(exe, dir.path())?;
+    struct Cleanup {
+        job: Option<OwnedHandle>,
+        process: Option<OwnedHandle>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            drop(self.job.take());
+            if let Some(p) = self.process.take() {
+                unsafe {
+                    WaitForSingleObject(p.as_raw_handle(), 2000);
+                }
+            }
+        }
+    }
+    let _cleanup = Cleanup {
+        job: Some(job),
+        process: Some(process),
+    };
     pipe.connect().await?;
     let mut message = String::new();
     pipe.take(128).read_to_string(&mut message).await?;

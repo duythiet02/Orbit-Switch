@@ -38,7 +38,7 @@ export default function AccountPlan({
     pro_trial: "Pro Trial",
     api_key: "API Key",
   };
-  const key = (card.plan || "").toLowerCase();
+  const key = (manual || card.plan || "").toLowerCase();
   const title =
     names[key] ||
     [...google, ...claude, ...plans.codex].find((p) => p.toLowerCase() === key);

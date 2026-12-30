@@ -6,13 +6,21 @@ const UNSUPPORTED: &str = "Nhà cung cấp này không trả hạn mức qua Orb
 const NO_PROJECT: &str = "Chưa xác định được dự án. Hãy mở Gemini CLI để hoàn tất thiết lập.";
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
-fn client() -> R<reqwest::Client> {
-    reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|_| NETWORK.into())
+fn client() -> R<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(15))
+                .build()
+                .map_err(|_| NETWORK.to_owned())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 async fn request(builder: reqwest::RequestBuilder) -> R<Value> {
@@ -38,19 +46,61 @@ fn text(value: &Value) -> Option<&str> {
 }
 
 fn gemini_rows(raw: &Value) -> Vec<Value> {
-    raw["buckets"].as_array().into_iter().flatten().filter_map(|b|{
-        let used=b["remainingFraction"].as_f64().filter(|p|(0.0..=1.0).contains(p)).map(|p|(1.-p)*100.);
-        let count=text(&b["remainingAmount"]).and_then(|s|s.parse::<u64>().ok()).or_else(||b["remainingAmount"].as_u64());
-        if used.is_none() && count.is_none(){return None;}
-        Some(json!({"kind":"model","group":text(&b["modelId"]).unwrap_or("Gemini"),
-            "unit":text(&b["tokenType"]),"used":used,"remaining":count.map(|n|n.to_string()),"resetIso":text(&b["resetTime"])}))
-    }).collect()
+    raw["buckets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| {
+            let count = text(&b["remainingAmount"])
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| b["remainingAmount"].as_u64());
+            let reset_iso = text(&b["resetTime"]);
+            let model_id = text(&b["modelId"]);
+            let used = match b.get("remainingFraction") {
+                Some(v) if !v.is_null() => v
+                    .as_f64()
+                    .filter(|p| (0.0..=1.0).contains(p))
+                    .map(|p| ((1.0 - p) * 100.0).clamp(0.0, 100.0)),
+                _ if count.is_none() && reset_iso.is_some() && model_id.is_some() => Some(100.0),
+                _ => None,
+            };
+            if used.is_none() && count.is_none() {
+                return None;
+            }
+            Some(json!({
+                "kind": "model",
+                "group": model_id.unwrap_or("Gemini"),
+                "unit": text(&b["tokenType"]),
+                "used": used,
+                "remaining": count.map(|n| n.to_string()),
+                "resetIso": reset_iso,
+            }))
+        })
+        .collect()
+}
+
+fn gemini_plan(info: &Value) -> Option<&'static str> {
+    ["paidTier", "currentTier"].into_iter().find_map(|key| {
+        let tier = &info[key];
+        [tier, &tier["name"], &tier["displayName"], &tier["id"]]
+            .into_iter()
+            .find_map(|v| plan_name(v.as_str()?))
+    })
 }
 
 async fn gemini(auth: &Value) -> R<Value> {
     if auth["expiry_date"]
         .as_u64()
-        .is_some_and(|v| v / 1000 <= unix_secs())
+        .or_else(|| {
+            auth["expiry_date"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v as u64)
+        })
+        .is_some_and(|v| {
+            let secs = if v > 10_000_000_000 { v / 1000 } else { v };
+            secs <= unix_secs()
+        })
     {
         return Err(AUTH.into());
     }
@@ -58,6 +108,7 @@ async fn gemini(auth: &Value) -> R<Value> {
     let http = client()?;
     let info=request(http.post("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
         .bearer_auth(token).json(&json!({"metadata":{"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}))).await?;
+    let detected_plan = gemini_plan(&info);
     let id = &info["cloudaicompanionProject"];
     let project = text(id).or_else(|| text(&id["id"])).ok_or(NO_PROJECT)?;
     let quota = request(
@@ -66,15 +117,39 @@ async fn gemini(auth: &Value) -> R<Value> {
             .json(&json!({"project":project})),
     )
     .await?;
-    Ok(json!({"windows":gemini_rows(&quota)}))
+    let mut out = json!({"windows":gemini_rows(&quota)});
+    if let Some(plan) = detected_plan {
+        out["plan"] = json!(plan);
+    }
+    Ok(out)
 }
 
 fn go_rows(raw: &Value) -> Vec<Value> {
-    [("rolling",300),("weekly",10080),("monthly",0)].into_iter().filter_map(|(kind,minutes)|{
-        let row=&raw["usage"][kind];
-        let used=row["percent"].as_f64().filter(|n|(0.0..=100.0).contains(n))?;
-        Some(json!({"kind":kind,"minutes":minutes,"group":"OpenCode Go","used":used,"resetIso":text(&row["resetsAt"])}))
-    }).collect()
+    [
+        ("rolling", "rollingUsage", 300),
+        ("weekly", "weeklyUsage", 10080),
+        ("monthly", "monthlyUsage", 0),
+    ]
+    .into_iter()
+    .filter_map(|(kind, legacy_key, minutes)| {
+        let row = raw["usage"].get(kind).or_else(|| raw.get(legacy_key))?;
+        let used = if row["status"].as_str() == Some("rate-limited") {
+            100.0
+        } else {
+            row["percent"]
+                .as_f64()
+                .filter(|n| (0.0..=100.0).contains(n))?
+        };
+        let reset_iso = text(&row["resetsAt"]).or_else(|| text(&row["resetAt"]));
+        Some(json!({
+            "kind": kind,
+            "minutes": minutes,
+            "group": "OpenCode Go",
+            "used": used,
+            "resetIso": reset_iso,
+        }))
+    })
+    .collect()
 }
 
 fn openrouter_rows(raw: &Value) -> Vec<Value> {
@@ -111,14 +186,32 @@ fn deepseek_rows(raw: &Value) -> Vec<Value> {
 }
 
 async fn key_limits(id: &str, data: &Value) -> R<Value> {
+    let key = text(&data["key"]).ok_or(AUTH)?;
+    let http = client()?;
+    if id == "opencode-go" {
+        let raw = match request(
+            http.get("https://opencode.ai/zen/go/v1/usage")
+                .bearer_auth(key),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => {
+                request(
+                    http.get("https://opencode.ai/inference/go/v1/usage")
+                        .bearer_auth(key),
+                )
+                .await?
+            }
+        };
+        return Ok(json!({"windows": go_rows(&raw)}));
+    }
     let (url, parse): (&str, fn(&Value) -> Vec<Value>) = match id {
-        "opencode-go" => ("https://opencode.ai/inference/go/v1/usage", go_rows),
         "deepseek" => ("https://api.deepseek.com/user/balance", deepseek_rows),
         "openrouter" => ("https://openrouter.ai/api/v1/key", openrouter_rows),
         _ => return Err(UNSUPPORTED.into()),
     };
-    let key = text(&data["key"]).ok_or(AUTH)?;
-    let raw = request(client()?.get(url).bearer_auth(key)).await?;
+    let raw = request(http.get(url).bearer_auth(key)).await?;
     Ok(json!({"windows":parse(&raw)}))
 }
 async fn open_limits(dir: &Path, auth: &Value) -> R<Value> {
@@ -150,7 +243,10 @@ async fn open_limits(dir: &Path, auth: &Value) -> R<Value> {
                 if !value["credits"].is_null() {
                     credits = value["credits"].clone();
                 }
-                let rows = value["windows"].as_array().ok_or(NETWORK)?;
+                let Some(rows) = value["windows"].as_array() else {
+                    notes.push(json!({"provider":name,"message":NETWORK}));
+                    continue;
+                };
                 if rows.is_empty() {
                     notes.push(json!({"provider":name,"message":"Chưa có hạn mức"}));
                 }
@@ -174,24 +270,83 @@ async fn open_limits(dir: &Path, auth: &Value) -> R<Value> {
 pub async fn provider_quota(app: String, id: String) -> R<Value> {
     let _permit = SLOTS.acquire().await.map_err(|_| NETWORK)?;
     let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
-    let book = read_book(&dir)?;
-    let card = book
-        .apps
-        .get(&app)
-        .and_then(|items| items.iter().find(|a| a.id == id))
-        .ok_or(AUTH)?;
-    let key = match app.as_str() {
-        "claude" | "claude_code" => return claude_meter::limits(&dir, &book, card, &app),
-        "gemini_cli" => "oauth_creds.json",
-        "open" => "auth.json",
-        _ => return Err(UNSUPPORTED.into()),
-    };
-    let raw = card.files.get(key).and_then(Option::as_deref).ok_or(AUTH)?;
-    let auth = serde_json::from_str(raw).map_err(|_| AUTH)?;
-    if app == "gemini_cli" {
-        gemini(&auth).await
-    } else {
-        open_limits(&dir, &auth).await
+    let read_dir = dir.clone();
+    let read_app = app.clone();
+    let read_id = id.clone();
+    enum Loaded {
+        Done(Value),
+        Remote(Value),
+    }
+    let loaded = tokio::task::spawn_blocking(move || -> R<Loaded> {
+        let book = read_book(&read_dir)?;
+        let card = book
+            .apps
+            .get(&read_app)
+            .and_then(|items| items.iter().find(|a| a.id == read_id))
+            .ok_or(AUTH)?;
+        let key = match read_app.as_str() {
+            "claude" | "claude_code" => {
+                return claude_meter::limits(&read_dir, &book, card, &read_app).map(Loaded::Done);
+            }
+            "gemini_cli" => "oauth_creds.json",
+            "open" => "auth.json",
+            _ => return Err(UNSUPPORTED.into()),
+        };
+        let raw = card.files.get(key).and_then(Option::as_deref).ok_or(AUTH)?;
+        let mut auth: Value = serde_json::from_str(raw).map_err(|_| AUTH)?;
+        if read_app == "gemini_cli" {
+            // Fallback to live oauth_creds.json for the active Gemini CLI account when saved token expired.
+            if let Ok(home) = folder("USERPROFILE") {
+                let (live, active_label, _) = detect_live(&home, "gemini_cli");
+                if live && account_id(&book, "gemini_cli", &active_label) == read_id {
+                    if let Ok(Some(live_raw)) = read_opt(&home.join(".gemini/oauth_creds.json")) {
+                        if let Ok(live_auth) = serde_json::from_str::<Value>(&live_raw) {
+                            auth = live_auth;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Loaded::Remote(auth))
+    })
+    .await
+    .map_err(|_| NETWORK)??;
+    match loaded {
+        Loaded::Done(value) => Ok(value),
+        Loaded::Remote(mut auth) if app == "gemini_cli" => {
+            if let Ok(http) = client() {
+                if let Ok(fresh_token) =
+                    router::oauth_pool::ensure_fresh_gemini_token(http, &dir, &id, &auth).await
+                {
+                    if let Some(obj) = auth.as_object_mut() {
+                        if obj.get("access_token").and_then(Value::as_str) != Some(&fresh_token) {
+                            obj.insert("access_token".into(), json!(fresh_token));
+                            obj.remove("expiry_date");
+                        }
+                    }
+                }
+            }
+            let res = gemini(&auth).await?;
+            if let Some(plan) = res["plan"].as_str().map(str::to_owned) {
+                let save_dir = dir.clone();
+                let save_id = id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    update_live_plan(&save_dir, "gemini_cli", &save_id, &plan);
+                })
+                .await;
+            }
+            if let Some(min_left) = res["windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|w| w["used"].as_f64().map(|u| (100.0 - u).clamp(0.0, 100.0)))
+                .reduce(f64::min)
+            {
+                router::oauth_pool::record_oauth_quota("gemini_cli", &id, min_left);
+            }
+            Ok(res)
+        }
+        Loaded::Remote(auth) => open_limits(&dir, &auth).await,
     }
 }
 
@@ -200,14 +355,21 @@ mod tests {
     use super::*;
     #[test]
     fn handles_zero_missing_and_invalid_model_quota() {
-        let rows = gemini_rows(
-            &json!({"buckets":[{"remainingFraction":0,"modelId":"a"},{"remainingFraction":0.82,"modelId":"b"},{"remainingAmount":"120"},{"remainingFraction":2},{}]}),
-        );
-        assert_eq!(rows.len(), 3);
+        let rows = gemini_rows(&json!({"buckets":[
+            {"remainingFraction":0,"modelId":"a"},
+            {"remainingFraction":0.82,"modelId":"b"},
+            {"remainingAmount":"120"},
+            {"modelId":"exhausted-proto3","resetTime":"2027-01-01T00:00:00Z"},
+            {"remainingFraction":2},
+            {}
+        ]}));
+        assert_eq!(rows.len(), 4);
         assert_eq!(rows[0]["used"], 100.);
         assert_eq!(rows[1]["used"].as_f64().unwrap().round(), 18.);
         assert_eq!(rows[2]["remaining"], "120");
         assert!(rows[2]["used"].is_null());
+        assert_eq!(rows[3]["group"], "exhausted-proto3");
+        assert_eq!(rows[3]["used"], 100.);
     }
     #[test]
     fn key_balances() {
@@ -230,6 +392,31 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[2]["kind"], "monthly");
         assert!(go_rows(&json!({"usage":{"rolling":{"percent":-2}}})).is_empty());
+
+        let legacy = go_rows(&json!({
+            "rollingUsage": {"status": "rate-limited", "resetAt": "2027-01-01T00:00:00Z"}
+        }));
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0]["used"], 100.0);
+        assert_eq!(legacy[0]["resetIso"], "2027-01-01T00:00:00Z");
+    }
+    #[test]
+    fn gemini_tier_extraction() {
+        assert_eq!(
+            gemini_plan(&json!({"paidTier":{"id":"standard-tier","name":"Pro"}})),
+            Some("Pro")
+        );
+        assert_eq!(
+            gemini_plan(&json!({"currentTier":{"id":"free-tier"}})),
+            Some("Free")
+        );
+        assert_eq!(
+            gemini_plan(
+                &json!({"paidTier":{"name":"Google AI Ultra"},"currentTier":{"id":"free-tier"}})
+            ),
+            Some("Ultra")
+        );
+        assert_eq!(gemini_plan(&json!({})), None);
     }
     #[tokio::test]
     async fn unknown_providers_do_not_send_credentials() {

@@ -29,8 +29,10 @@ export default function WorkspaceToolsView({ onMessage }) {
   // Prompts editor state
   const [promptScope, setPromptScope] = useState("agy");
   const [promptDraft, setPromptDraft] = useState("");
+  const loadSeqRef = React.useRef(0);
 
   async function load(nextTab = tab, nextScope = scope) {
+    const seq = ++loadSeqRef.current;
     setBusy(true);
     setError("");
     try {
@@ -42,6 +44,7 @@ export default function WorkspaceToolsView({ onMessage }) {
         revision: "",
         scope: nextTab === "mcp" ? nextScope : "agy",
       });
+      if (seq !== loadSeqRef.current) return;
       setData(res);
       if (nextTab === "prompts") {
         const cur =
@@ -52,17 +55,28 @@ export default function WorkspaceToolsView({ onMessage }) {
         }
       }
     } catch (e) {
-      setError(String(e));
+      if (seq === loadSeqRef.current) setError(String(e));
     } finally {
-      setBusy(false);
+      if (seq === loadSeqRef.current) setBusy(false);
     }
   }
 
   useEffect(() => {
+    setData(null);
     setPending(null);
     setEditingSkill(null);
     load(tab, scope);
   }, [tab, scope]);
+
+  function splitArgs(raw) {
+    const out = [];
+    const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      out.push(m[1] ?? m[2] ?? m[3]);
+    }
+    return out;
+  }
 
   function buildMcpPayload() {
     if (transport === "stdio") {
@@ -78,10 +92,7 @@ export default function WorkspaceToolsView({ onMessage }) {
       return JSON.stringify({
         transport: "stdio",
         command: mcpCmd.trim(),
-        args: mcpArgs
-          .split(/\s+/)
-          .map((s) => s.trim())
-          .filter(Boolean),
+        args: splitArgs(mcpArgs),
         env,
       });
     }
@@ -582,7 +593,7 @@ export default function WorkspaceToolsView({ onMessage }) {
                   style={{ minHeight: 190 }}
                   value={skillBody}
                   onChange={(e) => setSkillBody(e.target.value)}
-                  placeholder={tr("# Quy trình\\n1. ...")}
+                  placeholder={tr("# Quy trình\n1. ...")}
                 />
               </label>
               <footer>
@@ -646,7 +657,7 @@ export default function WorkspaceToolsView({ onMessage }) {
                 style={{ minHeight: 340 }}
                 value={promptDraft}
                 onChange={(e) => setPromptDraft(e.target.value)}
-                placeholder={tr("# Quy tắc làm việc toàn cục\\n...")}
+                placeholder={tr("# Quy tắc làm việc toàn cục\n...")}
               />
               <footer>
                 {promptItem.undo && (

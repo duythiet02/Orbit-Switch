@@ -7,23 +7,10 @@ use tauri::{
 };
 use tauri_winrt_notification::Toast;
 
-#[tauri::command]
-pub fn quota_status(app: AppHandle, event: String, left: Option<u8>) -> R<()> {
-    let en = desktop::ENGLISH.load(std::sync::atomic::Ordering::Relaxed);
-    let value = left.filter(|n| *n <= 100);
-    if event == "tray" {
-        if let Some(tray) = app.tray_by_id("orbit") {
-            let label = match value {
-                Some(n) if en => format!("Orbit Switch · Antigravity · {n}% left"),
-                Some(n) => format!("Orbit Switch · Antigravity · còn {n}%"),
-                None => "Orbit Switch".into(),
-            };
-            tray.set_tooltip(Some(label))
-                .map_err(|_| "Tray unavailable.")?;
-        }
-        return Ok(());
-    }
-    let text = match event.as_str() {
+static TRAY_CHANNEL: std::sync::Mutex<Option<Channel<String>>> = std::sync::Mutex::new(None);
+
+fn format_toast_body(event: &str, left: Option<u8>, en: bool) -> R<String> {
+    let text = match event {
         "low" => (
             "Antigravity quota is running low",
             "Hạn mức Antigravity sắp hết",
@@ -33,15 +20,47 @@ pub fn quota_status(app: AppHandle, event: String, left: Option<u8>) -> R<()> {
             "Hạn mức Antigravity đã phục hồi",
         ),
         "switch" => ("Account switched", "Đã chuyển tài khoản"),
+        "countdown" => (
+            "Switching Codex account soon — open Orbit to cancel or wait",
+            "Sắp chuyển tài khoản Codex — mở Orbit để Hủy hoặc Đợi rảnh",
+        ),
         "failed" => ("Could not switch accounts", "Không chuyển được tài khoản"),
         "login" => ("Check your sign-in", "Kiểm tra lại đăng nhập"),
         "update" => ("Update available", "Có bản cập nhật"),
-        _ => return Err("Unknown notification.".into()),
+        _ => return Err("Thông báo không hợp lệ.".into()),
     };
     let mut body = if en { text.0 } else { text.1 }.to_owned();
-    if let Some(n) = value {
-        body.push_str(&format!(" · {n}%"));
+    if let Some(n) = left {
+        if event == "countdown" {
+            body.push_str(&if en {
+                format!(" · {n}s")
+            } else {
+                format!(" · {n} giây")
+            });
+        } else if n <= 100 {
+            body.push_str(&format!(" · {n}%"));
+        }
     }
+    Ok(body)
+}
+
+#[tauri::command]
+pub fn quota_status(app: AppHandle, event: String, left: Option<u8>) -> R<()> {
+    let en = desktop::ENGLISH.load(std::sync::atomic::Ordering::Relaxed);
+    if event == "tray" {
+        let value = left.filter(|n| *n <= 100);
+        if let Some(tray) = app.tray_by_id("orbit") {
+            let label = match value {
+                Some(n) if en => format!("Orbit Switch · Antigravity · {n}% left"),
+                Some(n) => format!("Orbit Switch · Antigravity · còn {n}%"),
+                None => "Orbit Switch".into(),
+            };
+            tray.set_tooltip(Some(label))
+                .map_err(|_| "Khay hệ thống chưa sẵn sàng.")?;
+        }
+        return Ok(());
+    }
+    let body = format_toast_body(&event, left, en)?;
     Toast::new(Toast::POWERSHELL_APP_ID)
         .title("Orbit Switch")
         .text1(&body)
@@ -54,21 +73,40 @@ pub fn quota_status(app: AppHandle, event: String, left: Option<u8>) -> R<()> {
             Ok(())
         })
         .show()
-        .map_err(|_| "Windows notifications unavailable.".into())
+        .map_err(|_| "Thông báo Windows chưa khả dụng.".into())
+}
+
+#[test]
+fn toast_units_distinguish_seconds_and_percent() {
+    let vi_cd = format_toast_body("countdown", Some(12), false).unwrap();
+    assert!(vi_cd.ends_with(" · 12 giây") && !vi_cd.contains('%'));
+    let en_cd = format_toast_body("countdown", Some(12), true).unwrap();
+    assert!(en_cd.ends_with(" · 12s") && !en_cd.contains('%'));
+    assert!(format_toast_body("low", Some(15), false)
+        .unwrap()
+        .ends_with(" · 15%"));
+    assert!(format_toast_body("low", Some(15), true)
+        .unwrap()
+        .ends_with(" · 15%"));
 }
 
 #[tauri::command]
 pub fn connect(app: AppHandle, channel: Channel<String>, lang: Option<String>) -> R<()> {
-    build(app, Some(channel), lang.as_deref())
+    *TRAY_CHANNEL.lock().unwrap_or_else(|e| e.into_inner()) = Some(channel);
+    build(app, lang.as_deref())
 }
 
 #[tauri::command]
 pub fn refresh_tray(app: AppHandle, lang: Option<String>) -> R<()> {
-    build(app, None, lang.as_deref())
+    build(app, lang.as_deref())
 }
 
-fn build(app: AppHandle, channel: Option<Channel<String>>, lang: Option<&str>) -> R<()> {
-    let english = lang == Some("en");
+fn build(app: AppHandle, lang: Option<&str>) -> R<()> {
+    let english = match lang {
+        Some("en") => true,
+        Some("vi") => false,
+        _ => desktop::ENGLISH.load(std::sync::atomic::Ordering::Relaxed),
+    };
     desktop::ENGLISH.store(english, std::sync::atomic::Ordering::Relaxed);
     let err = |_: tauri::Error| "Không tạo được menu khay hệ thống".to_string();
     let menu = Menu::new(&app).map_err(err)?;
@@ -113,11 +151,15 @@ fn build(app: AppHandle, channel: Option<Channel<String>>, lang: Option<&str>) -
     if let Ok(local) = folder("LOCALAPPDATA") {
         let router_cfg = router::load_config(&local.join("OrbitDirect"));
         if !router_cfg.combos.is_empty() {
-            let running = app
-                .try_state::<router::RouterManager>()
-                .is_some_and(|m| m.is_running());
+            let mgr = app.try_state::<router::RouterManager>();
+            let running = mgr.as_ref().is_some_and(|m| m.is_running());
+            let bound = mgr
+                .as_ref()
+                .map(|m| m.state.bound_port.load(std::sync::atomic::Ordering::SeqCst) as u16)
+                .unwrap_or(0);
+            let port = if bound > 0 { bound } else { router_cfg.port };
             let label = if running {
-                format!("Antigravity · Local Router (127.0.0.1:{})", router_cfg.port)
+                format!("Antigravity · Local Router (127.0.0.1:{port})")
             } else {
                 (if english {
                     "Antigravity · Local Router (off)"
@@ -128,8 +170,10 @@ fn build(app: AppHandle, channel: Option<Channel<String>>, lang: Option<&str>) -
             };
             add("orbit:router", &label)?;
         }
-        let profiles: Vec<Profile> =
-            load(&local.join("OrbitDirect/profiles.dat"))?.unwrap_or_default();
+        let profiles: Vec<Profile> = load(&local.join("OrbitDirect/profiles.dat"))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         for p in profiles
             .iter()
             .filter(|p| matches!(p.protocol.as_str(), "chat" | "genai"))
@@ -154,7 +198,13 @@ fn build(app: AppHandle, channel: Option<Channel<String>>, lang: Option<&str>) -
     if let Some(tray) = app.tray_by_id("orbit") {
         return tray.set_menu(Some(menu)).map_err(err);
     }
-    let channel = channel.ok_or("Hãy mở lại Orbit để tạo khay hệ thống")?;
+    if TRAY_CHANNEL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none()
+    {
+        return Err("Hãy mở lại Orbit để tạo khay hệ thống".into());
+    }
     TrayIconBuilder::with_id("orbit")
         .icon(app.default_window_icon().ok_or("Thiếu biểu tượng")?.clone())
         .tooltip("Orbit · AI Switch")
@@ -171,7 +221,13 @@ fn build(app: AppHandle, channel: Option<Channel<String>>, lang: Option<&str>) -
                     let _ = w.set_focus();
                 }
                 if id != "show" {
-                    let _ = channel.send(id.to_owned());
+                    if let Some(ch) = TRAY_CHANNEL
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        let _ = ch.send(id.to_owned());
+                    }
                 }
             }
         })

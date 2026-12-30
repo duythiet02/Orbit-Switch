@@ -13,11 +13,11 @@
 <link rel="icon" href="images/logo.png">
 <style>
 *{box-sizing:border-box}body{margin:auto;width:min(1200px,91%);font:17px/1.55 'Segoe UI',sans-serif;color:#122345;background:radial-gradient(ellipse at 85% 22%,#dcd6ff,transparent 51%),radial-gradient(ellipse at 8% 52%,#cdeaff,transparent 50%),#f5faff;min-height:100vh}
-nav,footer,section,header{display:flex;align-items:center;justify-content:space-between;gap:16px}nav,footer{padding:26px 0}header{font-weight:750;font-size:21px;gap:10px}a{color:#164fc2;font-weight:600;text-decoration:none}a:hover{text-decoration:underline}
+nav,footer,section,header,.brand{display:flex;align-items:center;justify-content:space-between;gap:16px}header,footer{padding:26px 0}.brand{font-weight:750;font-size:21px;gap:10px}a{color:#164fc2;font-weight:600;text-decoration:none}a:hover{text-decoration:underline}
 section{padding:6vh 0;gap:4%}article{width:40%}figure{width:56%;margin:0}h1{font-size:clamp(40px,5vw,73px);line-height:1.04;letter-spacing:-.055em;margin:20px 0}span{color:#355ce7;background:linear-gradient(110deg,#055cec,#8442cd);background-clip:text;-webkit-text-fill-color:transparent}p,small,figcaption{color:#445677}small,figcaption{font-size:14px}b{font-size:13px;letter-spacing:.12em;color:#3551ab}
 .bar,figure img,.pill,details{background:#ffffff91;border:1px solid white;border-radius:24px;box-shadow:0 14px 48px #29398518,inset 0 1px 4px white;backdrop-filter:blur(15px)}figure img{display:block;width:100%;padding:7px;box-shadow:0 26px 65px #29398533}figcaption{text-align:center;padding:18px 0}.pill,button{display:inline-block;padding:9px 18px;font-size:15px}.primary{background:linear-gradient(#347afa,#164bd7);color:white;padding:14px 26px;margin:12px 0;border-radius:30px;box-shadow:0 8px 24px #184ce538,inset 0 1px 3px #fff9}
 .bar{display:flex;width:fit-content;padding:4px;margin:0 auto 18px}button{font-family:inherit;cursor:pointer;border:0;background:none;color:#253969;border-radius:22px;font-weight:600}button:hover,button[aria-pressed=true]{background:white;color:#144fdb;box-shadow:0 3px 10px #183e8020}details{padding:18px 25px;overflow-wrap:anywhere}summary{cursor:pointer;font-weight:600}footer{flex-wrap:wrap;font-size:14px}
-@media(max-width:850px){section{display:block;padding:22px 0}article,figure{width:100%;text-align:center}figure{margin-top:36px}button,.pill{padding:9px 12px;font-size:14px}header{font-size:17px}h1{font-size:clamp(39px,9vw,60px)}}
+@media(max-width:850px){section{display:block;padding:22px 0}article,figure{width:100%;text-align:center}figure{margin-top:36px}button,.pill{padding:9px 12px;font-size:14px}.brand{font-size:17px}h1{font-size:clamp(39px,9vw,60px)}}
 .stats{display:flex;align-items:center;flex-wrap:wrap;gap:7px;margin:20px 0}
 .stats a{display:flex;border-radius:20px;box-shadow:0 4px 12px #294f9221}
 .stats a:hover,.stats a:focus-visible{box-shadow:0 5px 15px #294f9240}
@@ -31,22 +31,22 @@ section{padding:6vh 0;gap:4%}article{width:40%}figure{width:56%;margin:0}h1{font
 }
 @media(prefers-reduced-motion:no-preference){.stats a{transition:transform .2s,box-shadow .2s}.stats a:hover{transform:translateY(-2px)}}
 </style>
-<nav><header><img width="42" height="42" src="images/logo.png" alt="">Orbit Switch</header><a class="pill" href="https://github.com/duythiet02/Orbit-Switch">GitHub ↗</a></nav>
+<header><div class="brand"><img width="42" height="42" src="images/logo.png" alt="">Orbit Switch</div><nav aria-label="Primary"><a class="pill" href="https://github.com/duythiet02/Orbit-Switch">GitHub ↗</a></nav></header>
 <main>
 <section>
 <article>
 <b>OPEN SOURCE · WINDOWS</b>
 <h1>Six AI tools.<br><span>One workspace.</span></h1>
 <p>Switch coding accounts, check supported account limits and set a fallback API provider from one Windows app.</p>
-<a class="pill primary" href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.8/Orbit.exe">↓ Download Orbit.exe</a><br>
-<small>v0.6.8 · Windows 10/11 x64 · WebView2 required</small>
+<a class="pill primary" href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.10/Orbit.exe">↓ Download Orbit.exe</a><br>
+<small>v0.6.10 · Windows 10/11 x64 · WebView2 required</small>
 <p><small>Updating from v0.6.2–v0.6.5? Close and reopen Orbit once after updating.</small></p>
 <div class="stats" role="group" aria-label="GitHub statistics">
     <a href="https://github.com/duythiet02/Orbit-Switch/releases"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/downloads.svg" height="32" alt="Orbit.exe downloads"></a>
     <a href="https://github.com/duythiet02/Orbit-Switch/stargazers"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/stars.svg" height="32" alt="GitHub stars"></a>
     <a href="https://github.com/duythiet02/Orbit-Switch/forks"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/forks.svg" height="32" alt="GitHub forks"></a>
 </div>
-<p><small><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.8">New in v0.6.8</a> · <strong>Smart Safe Switch</strong> keeps your session in place when it detects a running app or CLI. Finish your task, switch accounts and reopen saved work where access allows. <a href="https://github.com/duythiet02/Orbit-Switch/blob/main/docs/ACCOUNT-TOOLS.md">See how it works ↗</a></small></p>
+<p><small><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.10">New in v0.6.10</a> · <strong>OAuth Account Pool</strong> with Stream Peek failover and streaming usage tracking in Local Router, optional <strong>Antigravity CLI switching</strong> when workers are idle, and <strong>Codex Auto Pool Resume</strong> with global countdown and crash-safe receipts. <a href="https://github.com/duythiet02/Orbit-Switch/blob/main/docs/ACCOUNT-TOOLS.md">See how it works ↗</a></small></p>
 <p><small>Works with Antigravity, Codex, Claude Code, Gemini CLI, OpenCode and Claude Desktop. <a href="https://github.com/duythiet02/Orbit-Switch#supported-apps">Compare support ↗</a></small></p>
 </article>
 <figure>
@@ -58,8 +58,8 @@ section{padding:6vh 0;gap:4%}article{width:40%}figure{width:56%;margin:0}h1{font
 </figure>
 </section>
 <details><summary>Verify the download and get started</summary>
-<p>This executable is unsigned. Run <code>(Get-FileHash .\Orbit.exe -Algorithm SHA256).Hash</code> in PowerShell in your download folder. Check that the result matches the v0.6.8 digest below.</p>
-<code>26E088C51A4B1876751875D1FDAAD1ECA39C461A40A51912F5E5FD06F5471BA4</code>
+<p>This executable is unsigned. Windows SmartScreen may display a warning. Run <code>(Get-FileHash .\Orbit.exe -Algorithm SHA256).Hash</code> in PowerShell in your download folder. Check that the result matches the v0.6.10 digest below.</p>
+<code>FCFEC3B0A262BDFFE5A7E09678C48096B120DF715C17D9024FA4D914340B166A</code>
 <p>Open Dashboard to check quotas. Inactive Antigravity accounts show their last recorded readings. Press Ctrl + Shift + H to hide identities.</p><p><a href="https://github.com/duythiet02/Orbit-Switch/blob/main/docs/ACCOUNT-TOOLS.md">Explore account tools ↗</a> · <a href="https://github.com/duythiet02/Orbit-Switch#get-started">Read the guide ↗</a></p></details>
 </main>
 <footer>Orbit Switch · GPL-3.0 <a href="https://github.com/duythiet02/Orbit-Switch/releases">Release notes</a><a href="https://github.com/duythiet02/Orbit-Switch/tree/main/docs/press">Press kit</a></footer>

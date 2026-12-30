@@ -20,6 +20,7 @@ export default function ProviderForm({
   done,
   onCancel,
   onDirty,
+  onBusyChange,
 }) {
   const buildFromPreset = (vendor) => {
     const preset = PRESET_BY_VENDOR[vendor] || PRESET_BY_VENDOR["Tùy chỉnh"];
@@ -117,6 +118,7 @@ export default function ProviderForm({
 
   async function run(test) {
     setBusy(true);
+    onBusyChange?.(true);
     setInfo("");
     try {
       const profile = {
@@ -153,13 +155,13 @@ export default function ProviderForm({
           `${res.ms} ${tr("ms · Đã nhận")} ${res.names.length} ${tr("model. Thời gian đo cho API danh sách model.")}`,
         );
       } else {
-        onDirty?.(false);
         await done(profile);
       }
     } catch (e) {
       setInfo(tr(String(e)));
     } finally {
       setBusy(false);
+      onBusyChange?.(false);
     }
   }
 
@@ -280,7 +282,7 @@ export default function ProviderForm({
         </label>
         <label>
           {tr("Phân tầng ưu tiên (Router)")}
-          <select value={p.tier || ""} onChange={change("tier")}>
+          <select value={p.tier || "cheap"} onChange={change("tier")}>
             <option value="subscription">{tr("Tầng 1 · Gói chính")}</option>
             <option value="cheap">{tr("Tầng 2 · Giá tốt")}</option>
             <option value="free">{tr("Tầng 3 · Miễn phí")}</option>
@@ -305,6 +307,9 @@ export default function ProviderForm({
           {Object.entries(PROTOCOLS).map(([k, label]) => (
             <option key={k} value={k}>
               {label}
+              {!APPS[app].allowed.includes(k)
+                ? ` (${tr("chỉ dùng qua Router")})`
+                : ""}
             </option>
           ))}
         </select>
@@ -409,11 +414,19 @@ export default function ProviderForm({
       </label>
       {models.length > 0 && (
         <select
+          aria-label={tr("+ Thêm model từ danh sách")}
           value=""
           style={{ marginTop: 6 }}
           onChange={(e) => {
-            markDirty();
-            setMore([more, e.target.value].filter(Boolean).join(", "));
+            const val = e.target.value;
+            const existing = more
+              .split(/[,\n]/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+            if (!existing.includes(val)) {
+              markDirty();
+              setMore([...existing, val].join(", "));
+            }
           }}
         >
           <option value="" disabled>

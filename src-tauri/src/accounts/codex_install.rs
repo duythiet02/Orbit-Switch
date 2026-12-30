@@ -14,6 +14,9 @@ pub(super) fn path(dir: &Path) -> PathBuf {
 }
 
 pub(super) fn verified(file: &Path) -> R<bool> {
+    if file.is_symlink() {
+        return Err(INVALID.into());
+    }
     let mut input = match fs::File::open(file) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -29,7 +32,7 @@ pub(super) fn verified(file: &Path) -> R<bool> {
 
 pub(super) async fn install(dir: &Path) -> R<PathBuf> {
     static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _install=INSTALL.lock().await;
+    let _install = INSTALL.lock().await;
     let dest = path(dir);
     let cached = dest.clone();
     if tokio::task::spawn_blocking(move || verified(&cached))
@@ -47,7 +50,10 @@ pub(super) async fn install(dir: &Path) -> R<PathBuf> {
         .timeout(Duration::from_secs(900))
         .redirect(reqwest::redirect::Policy::custom(|a| {
             if a.previous().len() < 4
-                && a.url().host_str() == Some("release-assets.githubusercontent.com")
+                && matches!(
+                    a.url().host_str(),
+                    Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+                )
             {
                 a.follow()
             } else {
@@ -70,6 +76,9 @@ pub(super) async fn install(dir: &Path) -> R<PathBuf> {
             return Err(INVALID.into());
         }
         temp.write_all(&chunk).map_err(|_| DISK)?;
+    }
+    if written != SIZE {
+        return Err(NETWORK.into());
     }
     tokio::task::spawn_blocking(move || {
         temp.as_file().sync_all().map_err(|_| DISK)?;

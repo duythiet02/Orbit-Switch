@@ -19,6 +19,9 @@ const canRead = (app, card) => app === "claude" || card.has_snapshot;
 
 export default function QuotaDashboard({
   google,
+  agyAutoEnabled = false,
+  codexResume = null,
+  dark = false,
   privacy,
   togglePrivacy,
   refreshGoogle,
@@ -80,7 +83,7 @@ export default function QuotaDashboard({
       } finally {
         if (!stopped) {
           wait(false);
-          timer = setTimeout(poll, 300000);
+          timer = setTimeout(poll, 120000);
         }
       }
     }
@@ -134,7 +137,7 @@ export default function QuotaDashboard({
           const cards = all.filter(
             (c) =>
               match ||
-              [c.email, c.label, c.plan, c.group].some((s) =>
+              [c.email, c.label, c.plan, c.manual_plan, c.group].some((s) =>
                 s?.toLowerCase().includes(query),
               ),
           );
@@ -143,8 +146,36 @@ export default function QuotaDashboard({
           return (
             <section key={app} className="card overviewApp">
               <button className="overviewHeader" onClick={() => open(app)}>
-                <img src={info.icon} alt="" width={20} height={20} />
+                <img
+                  src={
+                    dark && app === "open"
+                      ? "/brands/opencode-dark.svg"
+                      : info.icon
+                  }
+                  alt=""
+                  width={20}
+                  height={20}
+                />
                 {info.name} · {cards.length}
+                {app === "agy" && agyAutoEnabled && (
+                  <span className="autoSwitchBadge on">{tr("Tự chuyển")}</span>
+                )}
+                {app === "codex" &&
+                  codexResume?.state?.continuous &&
+                  codexResume.working && (
+                    <span className="autoSwitchBadge on">
+                      {codexResume.switching
+                        ? tr("Đang chuyển")
+                        : codexResume.state.phase === "countdown"
+                          ? tr("Đếm ngược")
+                          : codexResume.state.next_retry_at
+                            ? tr("Đang chờ quota")
+                            : tr("Đang theo dõi")}
+                    </span>
+                  )}
+                {app === "codex" && codexResume?.error && (
+                  <span className="autoSwitchBadge warn">{tr("Gặp lỗi")}</span>
+                )}
                 <ArrowUpRight size={14} />
               </button>
               {!data && !error && <small>{tr("Đang đọc hạn mức…")}</small>}
@@ -178,10 +209,25 @@ export default function QuotaDashboard({
                 const entry = results[keyOf(app, c)];
                 const at = agy ? c.at * 1000 : entry?.at;
                 return (
-                  <div className="overviewEntry" key={c.id || c.email}>
+                  <div
+                    className="overviewEntry"
+                    key={`${c.id || c.email}-${i}`}
+                  >
                     <div className="toolsRow">
                       <b>{privacy ? "#" + (i + 1) : c.email || c.label}</b>
-                      <AccountPlan app={app} card={c} compact />
+                      <AccountPlan
+                        app={app}
+                        card={
+                          entry?.result?.plan
+                            ? {
+                                ...c,
+                                detected_plan: entry.result.plan,
+                                plan: String(entry.result.plan).toLowerCase(),
+                              }
+                            : c
+                        }
+                        compact
+                      />
                       {current && (
                         <span className="badge">{tr("Đang dùng")}</span>
                       )}

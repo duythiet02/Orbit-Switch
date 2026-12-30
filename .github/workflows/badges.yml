@@ -3,11 +3,11 @@ on:
   schedule:
     - cron: '17 * * * *'
   workflow_dispatch:
-permissions:
-  contents: write
 concurrency: orbit-badges
 jobs:
   update:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -19,6 +19,9 @@ jobs:
         with:
           ref: badges
           path: badges
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - run: node docs/press/badges.mjs
         env:
           ORBIT_METRICS_TOKEN: ${{ github.token }}

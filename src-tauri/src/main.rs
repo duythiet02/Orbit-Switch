@@ -118,6 +118,7 @@ fn manage(
     let local = folder("LOCALAPPDATA")?;
     let res = execute(
         &local,
+        &folder("APPDATA")?,
         &folder("USERPROFILE")?,
         &app,
         &action,
@@ -133,8 +134,53 @@ fn manage(
     Ok(res)
 }
 
+fn same_origin(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(ua), Ok(ub)) => ua.origin() == ub.origin(),
+        _ => false,
+    }
+}
+
+fn valid_profile_id(id: &str) -> bool {
+    id.len() >= 14 && id.len() <= 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn shared_probe_client() -> R<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(12))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| "Không tạo được kết nối".to_owned())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+async fn read_json_limited(response: reqwest::Response, max_bytes: usize) -> R<Value> {
+    if response
+        .content_length()
+        .is_some_and(|n| n > max_bytes as u64)
+    {
+        return Err("Phản hồi vượt quá giới hạn dung lượng.".into());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| "Không đọc được phản hồi JSON")?;
+    if bytes.len() > max_bytes {
+        return Err("Phản hồi vượt quá giới hạn dung lượng.".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "Không đọc được phản hồi JSON".into())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute(
     local: &Path,
+    roaming: &Path,
     home: &Path,
     app: &str,
     action: &str,
@@ -153,11 +199,15 @@ fn execute(
     fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| "Orbit đang bận")?;
     let vault = dir.join("profiles.dat");
     let mut list: Vec<Profile> = load(&vault)?.unwrap_or_default();
-    let paths = config::paths(app, home, local)?;
+    let paths = config::paths(app, home, local, roaming)?;
     let backup = dir.join(format!("{app}.undo"));
     let old = read(&paths)?;
+    let path_keys: Vec<String> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     let stamp = hash(&(
-        &paths,
+        &path_keys,
         &old,
         &list,
         fs::read(&backup).ok().map(|b| hash(&b)),
@@ -176,18 +226,20 @@ fn execute(
         for p in &mut list {
             p.key.clear();
         }
-        let history = load::<Undo>(&backup)?
+        let undo_doc = load::<Undo>(&backup).ok().flatten();
+        let history = undo_doc
+            .as_ref()
             .map(|u| u.history(app))
             .unwrap_or_default();
         return Ok(json!({
             "state": state,
             "paths": paths,
             "exists": old.iter().any(Option::is_some),
-            "undo": backup.exists(),
+            "undo": undo_doc.is_some(),
             "history": history,
             "revision": stamp,
             "profiles": list,
-            "launch": local.join("Programs/Antigravity/Antigravity.exe").is_file(),
+            "launch": google::desktop_login::executable().is_some(),
         }));
     }
     if revision.as_ref() != Some(&stamp) {
@@ -197,20 +249,14 @@ fn execute(
         let mut p = profile.ok_or("Thiếu dữ liệu")?;
         if p.id.is_empty() {
             validate(&p)?;
-            p.id = format!(
-                "{:x}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            );
+            p.id = uuid::Uuid::new_v4().simple().to_string();
             list.push(p);
         } else {
             let current = list
                 .iter_mut()
                 .find(|x| x.id == p.id)
                 .ok_or("Kết nối đã bị xóa")?;
-            if p.key.is_empty() && !current.key.is_empty() {
+            if p.key.is_empty() && !current.key.is_empty() && same_origin(&p.url, &current.url) {
                 p.key = current.key.clone();
             }
             validate(&p)?;
@@ -292,7 +338,8 @@ fn build_probe_request(c: &reqwest::Client, p: &Profile) -> reqwest::RequestBuil
     let url = p.url.trim_end_matches('/');
     match p.protocol.as_str() {
         "genai" => {
-            let r = c.get(format!("{}/v1beta/models", url.trim_end_matches("/v1beta")));
+            let base = config::root(url).trim_end_matches("/v1beta");
+            let r = c.get(format!("{base}/v1beta/models"));
             if p.key.is_empty() {
                 r
             } else {
@@ -337,17 +384,15 @@ async fn models(profile: Profile) -> R<Value> {
         let saved: Vec<Profile> =
             load(&folder("LOCALAPPDATA")?.join("OrbitDirect/profiles.dat"))?.unwrap_or_default();
         if let Some(orig) = saved.into_iter().find(|q| q.id == p.id) {
-            p.key = orig.key;
+            if same_origin(&p.url, &orig.url) {
+                p.key = orig.key;
+            }
         }
     }
     validate(&p)?;
-    let c = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "Không tạo được kết nối")?;
+    let c = shared_probe_client()?;
     let start = std::time::Instant::now();
-    let response = build_probe_request(&c, &p)
+    let response = build_probe_request(c, &p)
         .send()
         .await
         .map_err(|_| "Không kết nối được. Hãy kiểm tra địa chỉ và mạng.")?;
@@ -357,10 +402,7 @@ async fn models(profile: Profile) -> R<Value> {
             response.status().as_u16()
         ));
     }
-    let v: Value = response
-        .json()
-        .await
-        .map_err(|_| "Không đọc được phản hồi JSON")?;
+    let v: Value = read_json_limited(response, 4 * 1024 * 1024).await?;
     let mut contexts = std::collections::BTreeMap::new();
     let mut names: Vec<_> = v["models"]
         .as_array()
@@ -401,19 +443,20 @@ async fn speed_test(id: String) -> R<Value> {
         .into_iter()
         .find(|q| q.id == id)
         .ok_or("Không tìm thấy kết nối")?;
-    let c = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "Không tạo được kết nối")?;
+    validate(&p)?;
+    let c = shared_probe_client()?;
     let start = std::time::Instant::now();
-    match build_probe_request(&c, &p).send().await {
+    match build_probe_request(c, &p)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    {
         Ok(resp) => {
             let ms = start.elapsed().as_millis() as u64;
             let status = resp.status().as_u16();
             let ok = resp.status().is_success();
             let count = if ok {
-                resp.json::<Value>()
+                read_json_limited(resp, 4 * 1024 * 1024)
                     .await
                     .ok()
                     .and_then(|v| {
@@ -481,6 +524,13 @@ pub fn export_bundle_at(dir: &Path, include_keys: bool) -> R<String> {
 
 pub fn import_bundle_at(dir: &Path, payload: &str, overwrite_router: bool) -> R<Value> {
     fs::create_dir_all(dir).map_err(|_| "Không tạo được kho Orbit")?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("lock"))
+        .map_err(|_| "Không mở được kho")?;
+    fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| "Orbit đang bận")?;
     let v: Value = serde_json::from_str(payload.trim()).map_err(|_| "Tệp JSON không hợp lệ")?;
     if v["format"] != "orbit-bundle-v1" {
         return Err("Định dạng tệp không phải bản xuất Orbit (orbit-bundle-v1).".into());
@@ -499,7 +549,7 @@ pub fn import_bundle_at(dir: &Path, payload: &str, overwrite_router: bool) -> R<
                 || (e.name == p.name && e.url == p.url && e.protocol == p.protocol)
         });
         if let Some(cur) = matched {
-            if p.key.is_empty() {
+            if p.key.is_empty() && same_origin(&p.url, &cur.url) {
                 p.key = cur.key.clone();
             }
             if validate(&p).is_err() {
@@ -510,16 +560,8 @@ pub fn import_bundle_at(dir: &Path, payload: &str, overwrite_router: bool) -> R<
             *cur = p;
             updated += 1;
         } else {
-            if p.id.is_empty() || existing.iter().any(|e| e.id == p.id) {
-                p.id = format!(
-                    "{:x}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos()
-                        + added as u128
-                        + 1
-                );
+            if !valid_profile_id(&p.id) || existing.iter().any(|e| e.id == p.id) {
+                p.id = uuid::Uuid::new_v4().simple().to_string();
             }
             if validate(&p).is_err() {
                 skipped += 1;
@@ -535,14 +577,16 @@ pub fn import_bundle_at(dir: &Path, payload: &str, overwrite_router: bool) -> R<
     if overwrite_router && v.get("router").is_some_and(Value::is_object) {
         if let Ok(mut rcfg) = serde_json::from_value::<router::RouterConfig>(v["router"].clone()) {
             let live_cfg = router::load_config(dir);
-            if rcfg.token.trim().is_empty() {
+            if rcfg.token.trim().is_empty() || rcfg.token.bytes().any(|b| b < 0x20 || b == 0x7f) {
                 rcfg.token = live_cfg.token;
             }
             if rcfg.port < 1024 {
                 rcfg.port = live_cfg.port;
             }
-            combos_imported = rcfg.combos.len() as u32;
-            router::save_config(dir, &rcfg)?;
+            if router::validate_config(&mut rcfg).is_ok() {
+                combos_imported = rcfg.combos.len() as u32;
+                router::save_config(dir, &rcfg)?;
+            }
         }
     }
     Ok(json!({
@@ -571,7 +615,7 @@ fn import_bundle(
         rm.sync_profiles(list);
     }
     if overwrite_router {
-        *rm.state.config.write().unwrap() = router::load_config(&dir);
+        *rm.state.config.write().unwrap_or_else(|e| e.into_inner()) = router::load_config(&dir);
     }
     Ok(res)
 }
@@ -635,8 +679,18 @@ fn open_support_page() -> R<()> {
     Ok(())
 }
 
+#[tauri::command]
+fn cancel_login() -> R<()> {
+    desktop::cancel_login_signal();
+    Ok(())
+}
+
 fn request_exit(app: &tauri::AppHandle) {
     let Ok(_guard) = updates::APP_CHANGE.try_lock() else {
+        if desktop::login_in_progress() {
+            desktop::cancel_login_signal();
+            return;
+        }
         desktop::notify_busy();
         return;
     };
@@ -648,7 +702,9 @@ fn request_exit(app: &tauri::AppHandle) {
 
 fn main() {
     if env::args().nth(1).as_deref() == Some("--orbit-claude-quota") {
-        if accounts::claude_meter::report().is_err() { std::process::exit(1); }
+        if accounts::claude_meter::report().is_err() {
+            std::process::exit(1);
+        }
         return;
     }
     if let Some(id) = env::args()
@@ -677,7 +733,10 @@ fn main() {
         return;
     }
     updates::wait_for_previous();
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(test)]
+    let builder = builder.any_thread();
+    builder
         .manage(router::RouterManager::new())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -689,6 +748,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             open_support_page,
+            cancel_login,
             updates::finish_update,
             updates::check_update,
             updates::install_update,
@@ -705,6 +765,13 @@ fn main() {
             tray::quota_status,
             accounts::launch_project,
             accounts::resume_task,
+            accounts::resume_candidates,
+            accounts::pick_folder,
+            accounts::codex_resume::codex_resume_choices,
+            accounts::codex_resume::codex_resume_arm,
+            accounts::codex_resume::codex_resume_status,
+            accounts::codex_resume::codex_resume_cancel,
+            accounts::codex_resume::codex_resume_defer,
             google::google_login,
             google::chrome_profiles,
             google::open_chrome,

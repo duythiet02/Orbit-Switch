@@ -1,3 +1,6 @@
+import { AutoResumeButton, CodexResume, useCodexResume } from "./CodexResume.jsx";
+import { formatWaitReason } from "../lib/codexResumeLogic.js";
+import AutoSwitchToggle from "./AutoSwitchToggle.jsx";
 import SafeSwitch from "./SafeSwitch.jsx";
 import React, { useEffect, useState } from "react";
 import AccountPlan from "./AccountPlan.jsx";
@@ -36,9 +39,11 @@ function periodLabel(kind, group, minutes) {
   return tr(kind === "primary" ? "Kỳ chính" : "Kỳ phụ");
 }
 
-function AccountQuota({ app, card, reportError }) {
+function AccountQuota({ app, card, reportError, refreshKey = 0, onPlan }) {
   const [result, setResult] = useState(null);
   const claude = app === "claude" || app === "claude_code";
+  const onPlanRef = React.useRef(onPlan);
+  onPlanRef.current = onPlan;
   useEffect(() => {
     let stopped = false,
       timer;
@@ -48,11 +53,14 @@ function AccountQuota({ app, card, reportError }) {
           app === "codex"
             ? await invoke("codex_quota", { id: card.id })
             : await invoke("provider_quota", { app, id: card.id });
-        if (!stopped) setResult(data);
+        if (!stopped) {
+          setResult(data);
+          if (data?.plan) onPlanRef.current?.(card.id, data.plan);
+        }
       } catch (e) {
         if (!stopped) setResult({ error: String(e) });
       }
-      if (!stopped) timer = setTimeout(refresh, claude ? 30000 : 300000);
+      if (!stopped) timer = setTimeout(refresh, claude ? 30000 : 120000);
     }
     setResult(null);
     refresh();
@@ -60,7 +68,7 @@ function AccountQuota({ app, card, reportError }) {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [app, card, claude]);
+  }, [app, card.id, card.captured_at, card.label, claude, refreshKey]);
   return (
     <div className="quotaList">
       <QuotaDisplay result={result} />
@@ -81,12 +89,17 @@ function AccountQuota({ app, card, reportError }) {
 }
 
 export function QuotaDisplay({ result, desktop = false }) {
-  const { windows = [], credits, observed, notes = [], error } = result || {};
+  const { windows = [], credits, observed, notes = [], error, blocked } = result || {};
   const balance = credits?.unlimited ? tr("Không giới hạn") : credits?.balance;
   return (
     <div className="quotaList">
       {(!result || error) && (
         <small role="status">{tr(error || "Đang đọc hạn mức…")}</small>
+      )}
+      {blocked && (
+        <small role="status">
+          {tr("Tài khoản đang chạm giới hạn sử dụng hoặc chi tiêu.")}
+        </small>
       )}
       {result &&
         !error &&
@@ -113,7 +126,10 @@ export function QuotaDisplay({ result, desktop = false }) {
             ? Math.max(0, Math.round((100 - used) * 100) / 100)
             : null;
           const time = reset || Date.parse(resetIso) / 1000;
-          const expired = Number.isFinite(time) && time <= Date.now() / 1000;
+          const expired =
+            Number.isFinite(time) &&
+            time <= Date.now() / 1000 &&
+            (left == null || left < 100);
           const meta = [
             kind !== "model" &&
             kind !== "balance" &&
@@ -133,12 +149,14 @@ export function QuotaDisplay({ result, desktop = false }) {
                 </span>
                 <strong>
                   {expired
-                    ? tr("Đã qua kỳ")
-                    : [left == null ? null : left + "%", remaining]
-                        .filter((x) => x != null)
-                        .join(" · ") +
-                      " " +
-                      tr("còn lại")}
+                    ? tr("Đã đặt lại · chờ làm mới")
+                    : left == null && remaining == null
+                      ? tr("Đang cập nhật")
+                      : [left == null ? null : left + "%", remaining]
+                          .filter((x) => x != null)
+                          .join(" · ") +
+                        " " +
+                        tr("còn lại")}
                 </strong>
               </div>
               {meta && (
@@ -216,9 +234,17 @@ function ClaudeSync({ reportError }) {
   const [enabled, setEnabled] = useState(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
+    let stopped = false;
     invoke("claude_meter_setting", { enabled: null })
-      .then(setEnabled)
-      .catch((e) => reportError(String(e)));
+      .then((val) => {
+        if (!stopped) setEnabled(val);
+      })
+      .catch((e) => {
+        if (!stopped) reportError(String(e));
+      });
+    return () => {
+      stopped = true;
+    };
   }, [reportError]);
   async function toggle() {
     setBusy(true);
@@ -250,7 +276,13 @@ function ClaudeSync({ reportError }) {
     </div>
   );
 }
-export default function AppAccountsPanel({ appId, onMessage, privacy }) {
+export default function AppAccountsPanel({
+  appId,
+  onMessage,
+  privacy,
+  codexResume,
+  onRegisterRefresh,
+}) {
   const [data, setData] = useState(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -259,19 +291,35 @@ export default function AppAccountsPanel({ appId, onMessage, privacy }) {
   const [edit, setEdit] = useState(null);
   const [confirmRemove, setConfirmRemove] = useState(null);
   const [preparing, setPreparing] = useState(false);
+  const [loggingIn, setLoggingIn] = useState(false);
+  const [desktopKey, setDesktopKey] = useState(0);
+  const [quotaTick, setQuotaTick] = useState(0);
+  const runningRef = React.useRef(false);
+  const mountedRef = React.useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const info = APPS[appId];
 
   async function run(title, fn) {
-    setBusy(title);
-    setError("");
-    setNotice("");
+    if (runningRef.current) return;
+    runningRef.current = true;
+    if (mountedRef.current) {
+      setBusy(title);
+      setError("");
+      setNotice("");
+    }
     try {
       await fn();
     } catch (e) {
-      setError(String(e));
+      if (mountedRef.current) setError(String(e));
     } finally {
-      setBusy("");
+      runningRef.current = false;
+      if (mountedRef.current) setBusy("");
     }
   }
 
@@ -283,7 +331,12 @@ export default function AppAccountsPanel({ appId, onMessage, privacy }) {
       label,
       profile,
     });
+    if (!mountedRef.current) return res;
     setData(res);
+    if (op === "read" || op === "switch" || op === "capture") {
+      setDesktopKey((n) => n + 1);
+      setQuotaTick((n) => n + 1);
+    }
     if (res.notice) {
       setNotice(res.notice);
       onMessage?.(res.notice);
@@ -333,29 +386,34 @@ export default function AppAccountsPanel({ appId, onMessage, privacy }) {
         ? tr("Đang cài Codex CLI và đăng nhập qua Chrome…")
         : `${tr("Đang đăng nhập qua")} ${targetProfile}…`;
     run(title, async () => {
-      const res = await invoke("app_account_login", {
-        app: appId,
-        profile: targetProfile,
-        label: targetLabel || "",
-      });
-      setData(res);
-      if (res.notice) {
-        setNotice(res.notice);
-        onMessage?.(res.notice);
+      setLoggingIn(true);
+      try {
+        const res = await invoke("app_account_login", {
+          app: appId,
+          profile: targetProfile,
+          label: targetLabel || "",
+        });
+        setData(res);
+        if (res.notice) {
+          setNotice(res.notice);
+          onMessage?.(res.notice);
+        }
+      } finally {
+        setLoggingIn(false);
       }
     });
   }
 
   function captureCurrent() {
     run(tr("Đang lưu phiên…"), async () => {
-      await call("capture", "", data?.active_label || "", "");
+      await call("capture", data?.active_id || "", data?.active_label || "", "");
     });
   }
 
   function quickSwitch(card) {
-    run(`${tr("Đang chuyển sang")} ${card.label}…`, async () => {
-      await call("switch", card.id, card.label, card.profile || "");
-    });
+    run(`${tr("Đang chuyển sang")} ${card.label}…`, () =>
+      call("switch", card.id, card.label, card.profile || ""),
+    );
   }
 
   function handleSwitchClick(card) {
@@ -383,7 +441,125 @@ export default function AppAccountsPanel({ appId, onMessage, privacy }) {
     }
   }
 
+  const [routerState, setRouterState] = useState(null);
+  const [routerBusy, setRouterBusy] = useState(false);
+
+  const handlePlan = React.useCallback((cardId, plan) => {
+    if (!plan) return;
+    const lower = String(plan).toLowerCase();
+    setData((prev) => {
+      if (!prev?.list) return prev;
+      const idx = prev.list.findIndex((c) => c.id === cardId);
+      if (idx === -1) return prev;
+      const cur = prev.list[idx];
+      if (cur.detected_plan === plan && cur.plan === lower) return prev;
+      const nextList = [...prev.list];
+      nextList[idx] = { ...cur, detected_plan: plan, plan: lower };
+      return { ...prev, list: nextList };
+    });
+  }, []);
+
+  const fallbackResume = useCodexResume(appId === "codex" && !codexResume, () =>
+    call("read"),
+  );
+  const resume = codexResume || fallbackResume;
   const list = data?.list || [];
+  const savedSnapCount = list.filter((c) => c.has_snapshot).length;
+  const codexPhase = resume.state?.phase || "";
+  const codexErrorPhase =
+    codexPhase &&
+    ![
+      "watching",
+      "checking",
+      "countdown",
+      "restarting",
+      "submitting",
+      "started",
+      "completed",
+      "resumeCanceled",
+    ].includes(codexPhase);
+  const codexAutoOn = Boolean(resume.state?.continuous && resume.working);
+  const codexWaitReason = resume.state?.wait_reason || "";
+  const codexWaiting =
+    codexAutoOn &&
+    codexPhase === "watching" &&
+    (!!resume.state?.next_retry_at || !!codexWaitReason);
+  const codexBadge = resume.switching
+    ? tr("Đang chuyển")
+    : codexPhase === "countdown"
+      ? tr("Đếm ngược")
+      : codexWaiting
+        ? codexWaitReason === "quota_read_error" ||
+          codexWaitReason === "backup_auth_error" ||
+          codexWaitReason === "mixed_quota_and_errors"
+          ? tr("Cần kiểm tra")
+          : codexWaitReason === "no_backups"
+            ? tr("Thiếu dự phòng")
+            : codexWaitReason === "lock_busy" || codexWaitReason === "history_busy"
+              ? tr("Đang xử lý khác · đợi thử lại")
+              : tr("Đang chờ quota")
+        : codexAutoOn
+          ? tr("Đang theo dõi")
+          : codexErrorPhase || resume.error
+            ? tr("Gặp lỗi")
+            : tr("Đang tắt");
+
+  useEffect(() => {
+    if (appId !== "codex" || !onRegisterRefresh) return;
+    onRegisterRefresh(() => call("read"));
+    return () => onRegisterRefresh(null);
+  }, [appId, onRegisterRefresh]);
+
+  useEffect(() => {
+    if (appId !== "gemini_cli") return;
+    let canceled = false;
+    invoke("router_status")
+      .then((rs) => {
+        if (!canceled) setRouterState(rs);
+      })
+      .catch(() => {});
+    return () => {
+      canceled = true;
+    };
+  }, [appId]);
+
+  async function toggleCodexAuto(enabled) {
+    if (enabled) {
+      const ok = await resume.armAuto(true);
+      if (ok) localStorage.setItem("orbit.codex.autoSwitch", "yes");
+    } else {
+      const ok = await resume.cancel();
+      if (ok) localStorage.setItem("orbit.codex.autoSwitch", "no");
+    }
+  }
+
+  async function toggleGeminiPool(enabled) {
+    if (!routerState?.config) return;
+    setRouterBusy(true);
+    setError("");
+    try {
+      const nextCfg = {
+        ...routerState.config,
+        oauth_pools: {
+          ...(routerState.config.oauth_pools || {}),
+          gemini_enabled: enabled,
+        },
+      };
+      const updated = await invoke("router_config", { config: nextCfg });
+      setRouterState(updated);
+      setNotice(
+        enabled
+          ? updated?.running
+            ? tr("Đã bật Gemini CLI OAuth Pool trên Local Router.")
+            : tr("Đã bật Gemini CLI OAuth Pool. Hãy bật Local Router để chuyển 0s.")
+          : tr("Đã tắt Gemini CLI OAuth Pool."),
+      );
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setRouterBusy(false);
+    }
+  }
 
   return (
     <section
@@ -419,7 +595,7 @@ export default function AppAccountsPanel({ appId, onMessage, privacy }) {
               ? " " +
                 tr(
                   appId === "codex"
-                    ? "· Tự cài CLI khi đăng nhập (393 MB)"
+                    ? "· Tự cài CLI khi đăng nhập (393 MiB)"
                     : "· Chưa cài CLI",
                 )
               : ""}
@@ -454,10 +630,64 @@ export default function AppAccountsPanel({ appId, onMessage, privacy }) {
         </div>
       </div>
 
+      {appId === "codex" && !privacy && (
+        <AutoSwitchToggle
+          checked={codexAutoOn}
+          disabled={!!busy || !!edit || !!confirmRemove || resume.pending || resume.switching}
+          title={tr("Tự động chuyển tài khoản & tiếp tục agent")}
+          switchLabel={tr("Tự động chuyển tài khoản & tiếp tục agent")}
+          badge={codexBadge}
+          subtitle={
+            resume.switching
+              ? tr("Đang kiểm tra và chuyển tài khoản Codex…")
+              : codexPhase === "countdown"
+                ? tr("Đang đếm ngược trước khi chuyển tài khoản Codex — xem thanh thông báo phía trên.")
+                : codexWaiting
+                  ? formatWaitReason(resume.state, "", tr) ||
+                    tr("Tất cả tài khoản dự phòng đang hết quota — đang chờ tới mốc đặt lại.")
+                  : codexAutoOn
+                    ? savedSnapCount < 2
+                      ? tr("Cần lưu phiên ít nhất 2 tài khoản để tự chuyển.")
+                      : resume.state?.switches > 0
+                        ? `${tr("Đang theo dõi liên tục")} · ${tr("Số lượt tiếp tục thành công")} ${resume.state.switches}${
+                            resume.state.last_switched_to
+                              ? ` · ${resume.state.last_switched_to}`
+                              : ""
+                          }`
+                        : tr("Đang theo dõi liên tục · Tự chọn tài khoản còn nhiều quota nhất & gửi lệnh tiếp tục agent")
+                    : codexErrorPhase || resume.error
+                      ? tr("Chế độ theo dõi đã dừng do lỗi — kiểm tra chi tiết bên dưới rồi bật lại.")
+                      : tr("Gạt bật để tự theo dõi hết quota, đổi sang tài khoản dự phòng và gửi lệnh tiếp tục cho agent.")
+          }
+          onChange={toggleCodexAuto}
+        />
+      )}
+      {appId === "gemini_cli" && !privacy && routerState?.config && (
+        <AutoSwitchToggle
+          checked={Boolean(routerState.config.oauth_pools?.gemini_enabled)}
+          disabled={routerBusy || !!busy}
+          title={tr("Tự động chuyển tài khoản (Local Router Pool)")}
+          switchLabel={tr("Tự động chuyển tài khoản (Local Router Pool)")}
+          badge={
+            routerState.config.oauth_pools?.gemini_enabled
+              ? tr("Đang bật")
+              : tr("Đang tắt")
+          }
+          subtitle={
+            routerState.config.oauth_pools?.gemini_enabled
+              ? routerState.running
+                ? tr("Local Router đang chạy · Xoay tua OAuth 0s khi hết quota")
+                : tr("Đã bật Pool · Hãy bật Local Router để chuyển 0s")
+              : tr("Gạt bật để xoay tua tài khoản OAuth Gemini CLI không gián đoạn qua Local Router.")
+          }
+          onChange={toggleGeminiPool}
+        />
+      )}
+      {appId === "codex" && <CodexResume control={resume} privacy={privacy} list={list} />}
       <SafeSwitch app={appId} busy={busy} />
       {appId === "claude" && (
         <>
-          <DesktopUsage refreshKey={data} />
+          <DesktopUsage refreshKey={desktopKey} />
           <details>
             <summary>{tr("Đồng bộ Claude Code (tùy chọn)")}</summary>
             <ClaudeSync reportError={setError} />
@@ -467,21 +697,41 @@ export default function AppAccountsPanel({ appId, onMessage, privacy }) {
       {appId === "claude_code" && <ClaudeSync reportError={setError} />}
       {appId === "codex" && data?.cli_found === false && (
         <div className="toolsRow">
-          <button disabled={!!busy || preparing} onClick={async()=>{
-            setPreparing(true);
-            setError("");
-            try {
-              await invoke("prepare_codex");
-              setData(old=>({...old,cli_found:true}));
-            } catch(e) {setError(String(e));}
-            finally {setPreparing(false);}
-          }}>{tr(preparing?"Đang chuẩn bị Codex CLI…":"Chuẩn bị trước Codex CLI (393 MB)")}</button>
+          <button
+            disabled={!!busy || preparing}
+            onClick={() =>
+              run(tr("Đang chuẩn bị Codex CLI…"), async () => {
+                setPreparing(true);
+                try {
+                  await invoke("prepare_codex");
+                  if (mountedRef.current)
+                    setData((old) => ({ ...old, cli_found: true }));
+                } finally {
+                  if (mountedRef.current) setPreparing(false);
+                }
+              })
+            }
+          >
+            {tr(
+              preparing
+                ? "Đang chuẩn bị Codex CLI…"
+                : "Chuẩn bị trước Codex CLI (393 MiB)",
+            )}
+          </button>
         </div>
       )}
       {busy && (
-        <p role="status" className="googleStatus">
-          {busy}
-        </p>
+        <div role="status" className="googleStatus toolsRow">
+          <span>{busy}</span>
+          {loggingIn && (
+            <button
+              type="button"
+              onClick={() => invoke("cancel_login").catch(() => {})}
+            >
+              {tr("Hủy đăng nhập")}
+            </button>
+          )}
+        </div>
       )}
       {error && <div className="warn">{tr(error)}</div>}
       {notice && <p className="googleNote">{tr(notice)}</p>}
@@ -560,9 +810,12 @@ export default function AppAccountsPanel({ appId, onMessage, privacy }) {
           </h3>
           <p>{tr("Có thể khôi phục trong 7 ngày.")}</p>
           <footer>
-            <button onClick={() => setConfirmRemove(null)}>{tr("Hủy")}</button>
+            <button disabled={!!busy} onClick={() => setConfirmRemove(null)}>
+              {tr("Hủy")}
+            </button>
             <button
               className="primary"
+              disabled={!!busy}
               onClick={() =>
                 run(tr("Đang gỡ…"), async () => {
                   await call("remove", confirmRemove.id);
@@ -627,6 +880,8 @@ export default function AppAccountsPanel({ appId, onMessage, privacy }) {
                           app={appId}
                           card={card}
                           reportError={setError}
+                          refreshKey={quotaTick}
+                          onPlan={handlePlan}
                         />
                       )}
                       {card.has_snapshot ? (
@@ -656,6 +911,9 @@ export default function AppAccountsPanel({ appId, onMessage, privacy }) {
                       >
                         <Chrome /> {tr("Đăng nhập lại")}
                       </button>
+                      {appId === "codex" && !isActive && card.has_snapshot && !privacy && (
+                        <AutoResumeButton card={card} control={resume} busy={busy} />
+                      )}
                       {isActive
                         ? data?.supports_snapshot && (
                             <button disabled={!!busy} onClick={captureCurrent}>

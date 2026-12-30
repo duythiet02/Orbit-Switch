@@ -80,11 +80,44 @@ export default function RouterView({
     }));
   };
 
+  function normalizedConfig() {
+    const num = (v, def, min, max) => {
+      const n = Number(v);
+      return Number.isFinite(n)
+        ? Math.min(max, Math.max(min, Math.trunc(n)))
+        : def;
+    };
+    return {
+      ...cfg,
+      port: num(cfg.port, 15721, 1024, 65535),
+      timeout_secs: num(cfg.timeout_secs, 90, 5, 300),
+      max_retries: num(cfg.max_retries, 1, 0, 2),
+      cb_threshold: num(cfg.cb_threshold, 3, 1, 10),
+      cb_cooldown_secs: num(cfg.cb_cooldown_secs, 60, 5, 600),
+      affinity_scope: cfg.affinity_scope === "api_key" ? "api_key" : "session",
+      grace_retry_ms: num(cfg.grace_retry_ms, 1500, 200, 10000),
+      stream_peek_secs: num(cfg.stream_peek_secs, 45, 10, 180),
+      quota_reserve_pct: num(cfg.quota_reserve_pct, 5, 0, 50),
+      oauth_pools: {
+        codex_enabled: !!cfg.oauth_pools?.codex_enabled,
+        gemini_enabled: !!cfg.oauth_pools?.gemini_enabled,
+        preferred_codex_ids: Array.isArray(cfg.oauth_pools?.preferred_codex_ids)
+          ? cfg.oauth_pools.preferred_codex_ids
+          : [],
+        preferred_gemini_ids: Array.isArray(cfg.oauth_pools?.preferred_gemini_ids)
+          ? cfg.oauth_pools.preferred_gemini_ids
+          : [],
+      },
+    };
+  }
+
   async function saveConfig() {
     setBusy(true);
     setError("");
     try {
-      await invoke("router_save_config", { config: cfg });
+      const clean = normalizedConfig();
+      setCfg(clean);
+      await invoke("router_save_config", { config: clean });
       setDirty(false);
       await onRefresh();
       onMessage?.(tr("Đã lưu cấu hình bộ định tuyến cục bộ."));
@@ -99,8 +132,10 @@ export default function RouterView({
     setBusy(true);
     setError("");
     try {
+      const clean = normalizedConfig();
       if (dirty) {
-        await invoke("router_save_config", { config: cfg });
+        setCfg(clean);
+        await invoke("router_save_config", { config: clean });
         setDirty(false);
       }
       if (running) {
@@ -109,7 +144,7 @@ export default function RouterView({
       } else {
         await invoke("router_start");
         onMessage?.(
-          `${tr("Bộ định tuyến cục bộ đã bật tại 127.0.0.1:")}${cfg.port}.`,
+          `${tr("Bộ định tuyến cục bộ đã bật tại 127.0.0.1:")}${clean.port}.`,
         );
       }
       await onRefresh();
@@ -129,7 +164,26 @@ export default function RouterView({
     }
   }
 
+  async function runRouterAction(fn) {
+    setBusy(true);
+    setError("");
+    try {
+      await fn();
+      await onRefresh();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function regenerateToken() {
+    if (
+      dirty &&
+      !window.confirm(tr("Bạn có thay đổi chưa lưu. Bỏ thay đổi và tiếp tục?"))
+    ) {
+      return;
+    }
     setBusy(true);
     setError("");
     try {
@@ -184,7 +238,9 @@ export default function RouterView({
 
   function addStep() {
     const first = profiles[0];
-    if (!first) {
+    const oauthList = status?.oauth_accounts || [];
+    const defaultId = first ? first.id : oauthList.length > 0 ? "oauth:codex" : "";
+    if (!defaultId) {
       setError(
         tr("Hãy thêm ít nhất một kết nối API trước khi tạo bước dự phòng."),
       );
@@ -193,10 +249,11 @@ export default function RouterView({
     const next = [
       ...combo.steps,
       {
-        profile_id: first.id,
+        profile_id: defaultId,
         model_override: "",
-        tier:
-          first.tier === "free"
+        tier: !first
+          ? "tier1"
+          : first.tier === "free"
             ? "tier3"
             : first.tier === "cheap"
               ? "tier2"
@@ -217,7 +274,31 @@ export default function RouterView({
 
   const circuits = status?.circuits || {};
   const logs = status?.logs || [];
+  const oauthAccounts = status?.oauth_accounts || [];
+  const codexCount = oauthAccounts.filter((a) => a.app === "codex").length;
+  const geminiCount = oauthAccounts.filter((a) => a.app === "gemini_cli").length;
   const nowMs = status?.now_ms || Date.now();
+  const oauthPools = cfg.oauth_pools || {
+    codex_enabled: false,
+    gemini_enabled: false,
+    preferred_codex_ids: [],
+    preferred_gemini_ids: [],
+  };
+  const circuitKindLabel = (kind) =>
+    ({
+      quota_exhausted: tr("Hết quota"),
+      rate_limit_exceeded: tr("Giới hạn tốc độ"),
+      model_capacity: tr("Quá tải model"),
+      verification_required: tr("Cần xác minh"),
+      auth_failed: tr("Lỗi xác thực"),
+      server_error: tr("Lỗi máy chủ"),
+    })[kind] || "";
+  const stepLabel = (pid) => {
+    if (pid === "oauth:codex") return `Codex OAuth Pool (${codexCount})`;
+    if (pid === "oauth:gemini_cli") return `Gemini CLI OAuth Pool (${geminiCount})`;
+    const found = oauthAccounts.find((a) => a.pool_id === pid);
+    return found ? `${found.label} (${found.app})` : `${tr("Kết nối đã bị xóa")} (${pid})`;
+  };
 
   return (
     <>
@@ -269,7 +350,9 @@ export default function RouterView({
               max={65535}
               value={cfg.port}
               onChange={(e) =>
-                updateCfg({ port: Number(e.target.value) || 15721 })
+                updateCfg({
+                  port: e.target.value === "" ? "" : Number(e.target.value),
+                })
               }
             />
           </label>
@@ -333,7 +416,26 @@ export default function RouterView({
               <button
                 key={id}
                 disabled={busy}
-                onClick={() => onApplyToApp(id, `router:${cfg.active_combo}`)}
+                onClick={async () => {
+                  if (dirty) {
+                    setBusy(true);
+                    setError("");
+                    try {
+                      const clean = normalizedConfig();
+                      setCfg(clean);
+                      await invoke("router_save_config", { config: clean });
+                      setDirty(false);
+                      await onRefresh();
+                    } catch (e) {
+                      setError(String(e));
+                      setBusy(false);
+                      return;
+                    } finally {
+                      setBusy(false);
+                    }
+                  }
+                  onApplyToApp(id, `router:${cfg.active_combo}`);
+                }}
               >
                 <Plus /> {APPS[id].name}
               </button>
@@ -375,6 +477,7 @@ export default function RouterView({
           ))}
           <div className="actions" style={{ marginLeft: "auto" }}>
             <input
+              aria-label={tr("Tên combo mới...")}
               placeholder={tr("Tên combo mới...")}
               value={newComboName}
               onChange={(e) => setNewComboName(e.target.value)}
@@ -383,7 +486,7 @@ export default function RouterView({
             <button
               type="button"
               onClick={addCombo}
-              disabled={!newComboName.trim()}
+              disabled={busy || !newComboName.trim()}
             >
               <Plus /> {tr("Tạo")}
             </button>
@@ -403,7 +506,10 @@ export default function RouterView({
           <div className="actions">
             <span className="pill local">ID: orbit/{combo.id}</span>
             {cfg.active_combo !== combo.id ? (
-              <button onClick={() => updateCfg({ active_combo: combo.id })}>
+              <button
+                disabled={busy}
+                onClick={() => updateCfg({ active_combo: combo.id })}
+              >
                 {tr("Đặt làm mặc định")}
               </button>
             ) : (
@@ -413,11 +519,15 @@ export default function RouterView({
             )}
           </div>
           <div className="actions">
-            <button onClick={addStep}>
+            <button disabled={busy} onClick={addStep}>
               <Plus /> {tr("Thêm bước dự phòng")}
             </button>
             {cfg.combos.length > 1 && (
-              <button className="danger" onClick={() => deleteCombo(combo.id)}>
+              <button
+                className="danger"
+                disabled={busy}
+                onClick={() => deleteCombo(combo.id)}
+              >
                 <Trash2 /> {tr("Xóa combo")}
               </button>
             )}
@@ -431,6 +541,8 @@ export default function RouterView({
             <div className="comboStep" key={`${combo.id}-${idx}`}>
               <span className="prioTag">P{idx + 1}</span>
               <select
+                aria-label={tr("Nhà cung cấp")}
+                disabled={busy}
                 value={step.profile_id}
                 style={{ flex: "1 1 200px", minHeight: 32 }}
                 onChange={(e) => {
@@ -439,13 +551,38 @@ export default function RouterView({
                   updateComboSteps(next);
                 }}
               >
+                {!profiles.some((p) => p.id === step.profile_id) &&
+                  !step.profile_id.startsWith("oauth:") && (
+                    <option disabled value={step.profile_id}>
+                      {stepLabel(step.profile_id)}
+                    </option>
+                  )}
                 {profiles.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name} ({p.model})
                   </option>
                 ))}
+                <optgroup label={tr("Tài khoản OAuth (Pool)")}>
+                  <option value="oauth:codex">
+                    Codex OAuth Pool ({codexCount})
+                  </option>
+                  <option value="oauth:gemini_cli">
+                    Gemini CLI OAuth Pool ({geminiCount})
+                  </option>
+                  {oauthAccounts.map((acc) => (
+                    <option key={acc.pool_id} value={acc.pool_id}>
+                      {acc.label} ({acc.app}
+                      {acc.remaining_pct != null
+                        ? ` · ${Math.round(acc.remaining_pct)}%`
+                        : ""}
+                      )
+                    </option>
+                  ))}
+                </optgroup>
               </select>
               <select
+                aria-label={tr("Phân tầng ưu tiên (Router)")}
+                disabled={busy}
                 value={step.tier}
                 style={{ width: 145, minHeight: 32 }}
                 onChange={(e) => {
@@ -459,6 +596,8 @@ export default function RouterView({
                 <option value="tier3">{tr("Tầng 3 · Miễn phí")}</option>
               </select>
               <input
+                aria-label={tr("Ghi đè model (tùy chọn)")}
+                disabled={busy}
                 placeholder={tr("Ghi đè model (tùy chọn)")}
                 value={step.model_override || ""}
                 style={{ width: 185, minHeight: 32 }}
@@ -471,7 +610,7 @@ export default function RouterView({
               <button
                 className="ghost"
                 title={tr("Đưa lên ưu tiên cao hơn")}
-                disabled={idx === 0}
+                disabled={busy || idx === 0}
                 onClick={() => moveStep(idx, -1)}
               >
                 <ArrowUp />
@@ -479,12 +618,13 @@ export default function RouterView({
               <button
                 className="ghost"
                 title={tr("Hạ xuống ưu tiên thấp hơn")}
-                disabled={idx === combo.steps.length - 1}
+                disabled={busy || idx === combo.steps.length - 1}
                 onClick={() => moveStep(idx, 1)}
               >
                 <ArrowDown />
               </button>
               <button
+                disabled={busy}
                 onClick={() => {
                   const next = [...combo.steps];
                   next[idx] = { ...step, enabled: !step.enabled };
@@ -496,6 +636,7 @@ export default function RouterView({
               <button
                 className="ghost"
                 title={tr("Gỡ bước")}
+                disabled={busy}
                 onClick={() =>
                   updateComboSteps(combo.steps.filter((_, i) => i !== idx))
                 }
@@ -505,6 +646,100 @@ export default function RouterView({
             </div>
           ))
         )}
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <div
+          className="actions"
+          style={{ justifyContent: "space-between", flexWrap: "wrap" }}
+        >
+          <div>
+            <h3>{tr("OAuth Account Pool (Chuyển không gián đoạn)")}</h3>
+            <small>
+              {tr("Tự xoay tua tài khoản OAuth đã lưu khi gặp lỗi 429/hết quota mà không cần khởi động lại ứng dụng.")}
+            </small>
+          </div>
+          {dirty && (
+            <button className="primary" disabled={busy} onClick={saveConfig}>
+              <Save /> {tr("Lưu thay đổi")}
+            </button>
+          )}
+        </div>
+        <div className="actions" style={{ flexWrap: "wrap", marginTop: 10 }}>
+          <label className="chip">
+            <input
+              type="checkbox"
+              disabled={busy}
+              checked={!!oauthPools.codex_enabled}
+              onChange={(e) =>
+                updateCfg({
+                  oauth_pools: { ...oauthPools, codex_enabled: e.target.checked },
+                })
+              }
+            />{" "}
+            Codex OAuth Pool ({codexCount})
+          </label>
+          <label className="chip">
+            <input
+              type="checkbox"
+              disabled={busy}
+              checked={!!oauthPools.gemini_enabled}
+              onChange={(e) =>
+                updateCfg({
+                  oauth_pools: { ...oauthPools, gemini_enabled: e.target.checked },
+                })
+              }
+            />{" "}
+            Gemini CLI OAuth Pool ({geminiCount})
+          </label>
+        </div>
+        <div className="fieldGrid" style={{ marginTop: 10 }}>
+          <label>
+            {tr("Dự trữ hạn mức (%)")}
+            <input
+              type="number"
+              min={0}
+              max={50}
+              value={cfg.quota_reserve_pct ?? 5}
+              onChange={(e) =>
+                updateCfg({
+                  quota_reserve_pct:
+                    e.target.value === "" ? "" : Number(e.target.value),
+                })
+              }
+            />
+          </label>
+          <label>
+            {tr("Thử lại nhanh 429 (ms)")}
+            <input
+              type="number"
+              min={200}
+              max={10000}
+              value={cfg.grace_retry_ms ?? 1500}
+              onChange={(e) =>
+                updateCfg({
+                  grace_retry_ms:
+                    e.target.value === "" ? "" : Number(e.target.value),
+                })
+              }
+            />
+          </label>
+          <label>
+            {tr("Chờ byte đầu Stream Peek (s)")}
+            <input
+              type="number"
+              min={10}
+              max={180}
+              value={cfg.stream_peek_secs ?? 45}
+              onChange={(e) =>
+                updateCfg({
+                  stream_peek_secs:
+                    e.target.value === "" ? "" : Number(e.target.value),
+                })
+              }
+            />
+          </label>
+        </div>
       </div>
 
       <div className="grid2" style={{ marginTop: 14 }}>
@@ -519,7 +754,10 @@ export default function RouterView({
                 max={300}
                 value={cfg.timeout_secs}
                 onChange={(e) =>
-                  updateCfg({ timeout_secs: Number(e.target.value) || 90 })
+                  updateCfg({
+                    timeout_secs:
+                      e.target.value === "" ? "" : Number(e.target.value),
+                  })
                 }
               />
             </label>
@@ -529,7 +767,18 @@ export default function RouterView({
                 <option value="ordered">{tr("Theo thứ tự")}</option>
                 <option value="balanced">{tr("Luân phiên")}</option>
                 <option value="sticky">{tr("Theo phiên")} · X-Orbit-Session</option>
+                <option value="cache_first">{tr("Ưu tiên Cache · Chuyển ngay khi hết quota")}</option>
                 <option value="fastest">{tr("Độ trễ thấp")}</option>
+              </select>
+            </label>
+            <label>
+              {tr("Phạm vi bám dính")}
+              <select
+                value={cfg.affinity_scope || "session"}
+                onChange={(e) => updateCfg({ affinity_scope: e.target.value })}
+              >
+                <option value="session">{tr("Theo phiên")}</option>
+                <option value="api_key">{tr("Theo API Key")}</option>
               </select>
             </label>
             <label>
@@ -540,7 +789,10 @@ export default function RouterView({
                 max={2}
                 value={cfg.max_retries}
                 onChange={(e) =>
-                  updateCfg({ max_retries: Number(e.target.value) || 0 })
+                  updateCfg({
+                    max_retries:
+                      e.target.value === "" ? "" : Number(e.target.value),
+                  })
                 }
               />
             </label>
@@ -552,7 +804,10 @@ export default function RouterView({
                 max={10}
                 value={cfg.cb_threshold}
                 onChange={(e) =>
-                  updateCfg({ cb_threshold: Number(e.target.value) || 3 })
+                  updateCfg({
+                    cb_threshold:
+                      e.target.value === "" ? "" : Number(e.target.value),
+                  })
                 }
               />
             </label>
@@ -564,7 +819,10 @@ export default function RouterView({
                 max={600}
                 value={cfg.cb_cooldown_secs}
                 onChange={(e) =>
-                  updateCfg({ cb_cooldown_secs: Number(e.target.value) || 60 })
+                  updateCfg({
+                    cb_cooldown_secs:
+                      e.target.value === "" ? "" : Number(e.target.value),
+                  })
                 }
               />
             </label>
@@ -583,15 +841,17 @@ export default function RouterView({
           >
             <h3>{tr("Sức khỏe nhà cung cấp")}</h3>
             <button
-              onClick={async () => {
-                await invoke("router_reset_circuit", { profileId: null });
-                await onRefresh();
-              }}
+              disabled={busy}
+              onClick={() =>
+                runRouterAction(() =>
+                  invoke("router_reset_circuit", { profileId: null }),
+                )
+              }
             >
               <RotateCcw /> {tr("Đặt lại tất cả")}
             </button>
           </div>
-          {profiles.length === 0 ? (
+          {profiles.length === 0 && oauthAccounts.length === 0 ? (
             <p>{tr("Chưa có nhà cung cấp nào trong kho.")}</p>
           ) : (
             <div className="tableWrap">
@@ -611,13 +871,14 @@ export default function RouterView({
                     const leftSec = cooling
                       ? Math.ceil((c.open_until_ms - nowMs) / 1000)
                       : 0;
+                    const reason = circuitKindLabel(c?.kind);
                     return (
                       <tr key={p.id}>
                         <td>{p.name}</td>
                         <td>
                           {cooling ? (
-                            <span className="latency err">
-                              <ShieldAlert size={11} /> {tr("Hạ nhiệt")}{" "}
+                            <span className="latency err" title={c?.last_error || ""}>
+                              <ShieldAlert size={11} /> {reason ? `${reason} · ` : `${tr("Hạ nhiệt")} `}
                               {leftSec}s
                             </span>
                           ) : (
@@ -631,13 +892,68 @@ export default function RouterView({
                           {(c?.failures > 0 || cooling) && (
                             <button
                               className="ghost"
+                              disabled={busy}
                               title={tr("Đặt lại mạch")}
-                              onClick={async () => {
-                                await invoke("router_reset_circuit", {
-                                  profileId: p.id,
-                                });
-                                await onRefresh();
-                              }}
+                              onClick={() =>
+                                runRouterAction(() =>
+                                  invoke("router_reset_circuit", {
+                                    profileId: p.id,
+                                  }),
+                                )
+                              }
+                            >
+                              <RotateCcw />
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {oauthAccounts.map((acc) => {
+                    const c = circuits[acc.pool_id];
+                    const cooling = c && c.open_until_ms > nowMs;
+                    const leftSec = cooling
+                      ? Math.ceil((c.open_until_ms - nowMs) / 1000)
+                      : 0;
+                    const reason = circuitKindLabel(c?.kind);
+                    return (
+                      <tr key={acc.pool_id}>
+                        <td>
+                          {acc.label}{" "}
+                          <small className="muted">
+                            ({acc.app}
+                            {acc.remaining_pct != null
+                              ? ` · ${Math.round(acc.remaining_pct)}%`
+                              : ""}
+                            )
+                          </small>
+                        </td>
+                        <td>
+                          {cooling ? (
+                            <span className="latency err" title={c?.last_error || ""}>
+                              <ShieldAlert size={11} /> {reason ? `${reason} · ` : `${tr("Hạ nhiệt")} `}
+                              {leftSec}s
+                            </span>
+                          ) : (
+                            <span className="latency fast">
+                              {tr("Sẵn sàng")}
+                            </span>
+                          )}
+                        </td>
+                        <td>{c?.failures || 0}</td>
+                        <td>
+                          {(c?.failures > 0 || cooling) && (
+                            <button
+                              className="ghost"
+                              disabled={busy}
+                              title={tr("Đặt lại mạch")}
+                              onClick={() =>
+                                runRouterAction(() =>
+                                  invoke("router_reset_circuit", {
+                                    profileId: acc.pool_id,
+                                  }),
+                                )
+                              }
                             >
                               <RotateCcw />
                             </button>
@@ -666,11 +982,10 @@ export default function RouterView({
               <RefreshCw /> {tr("Cập nhật")}
             </button>
             <button
-              disabled={!logs.length}
-              onClick={async () => {
-                await invoke("router_clear_logs");
-                await onRefresh();
-              }}
+              disabled={busy || !logs.length}
+              onClick={() =>
+                runRouterAction(() => invoke("router_clear_logs"))
+              }
             >
               <Trash2 /> {tr("Xóa log")}
             </button>
@@ -713,8 +1028,14 @@ export default function RouterView({
                     </td>
                     <td>{l.ms} ms</td>
                     <td>{l.attempts}</td>
-                    <td>
-                      {l.input_tokens || l.output_tokens
+                    <td
+                      title={
+                        !l.usage_known && !l.input_tokens && !l.output_tokens
+                          ? tr("Nhà cung cấp không trả số liệu token")
+                          : undefined
+                      }
+                    >
+                      {l.usage_known || l.input_tokens || l.output_tokens
                         ? `${l.input_tokens} / ${l.output_tokens}`
                         : "—"}
                     </td>

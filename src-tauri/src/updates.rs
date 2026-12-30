@@ -8,7 +8,118 @@ const NETWORK: &str = "Không thể kết nối GitHub. Hãy thử lại sau.";
 const INVALID: &str = "Không xác minh được bản cập nhật. Orbit chưa thay đổi.";
 const WRITE: &str = "Không thể thay tệp Orbit. Kiểm tra quyền ghi và đóng các bản Orbit khác.";
 const LIMIT: u64 = 128 * 1024 * 1024;
+const REQUIRE_SIGNED: bool =
+    matches!(option_env!("ORBIT_REQUIRE_SIGNED_UPDATES"), Some(v) if matches!(v.as_bytes(), b"1"));
 pub(crate) static APP_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) fn verify_authenticode(path: &Path) -> R<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    #[repr(C)]
+    struct WintrustFileInfo {
+        cb_struct: u32,
+        pcwsz_file_path: *const u16,
+        h_file: *mut c_void,
+        pg_known_subject: *const Guid,
+    }
+    #[repr(C)]
+    struct WintrustData {
+        cb_struct: u32,
+        p_policy_callback_data: *mut c_void,
+        p_sip_client_data: *mut c_void,
+        dw_ui_choice: u32,
+        fdw_revocation_checks: u32,
+        dw_union_choice: u32,
+        p_file: *mut WintrustFileInfo,
+        dw_state_action: u32,
+        h_wvt_state_data: *mut c_void,
+        pwsz_url_reference: *const u16,
+        dw_prov_flags: u32,
+        dw_ui_context: u32,
+        p_signature_settings: *mut c_void,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+    type FnWinVerifyTrust =
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut WintrustData) -> i32;
+    const WINTRUST_ACTION_GENERIC_VERIFY_V2: Guid = Guid {
+        data1: 0x00AA_C56B,
+        data2: 0xCD44,
+        data3: 0x11D0,
+        data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+    };
+    const WTD_UI_NONE: u32 = 2;
+    const WTD_REVOKE_WHOLECHAIN: u32 = 1;
+    const WTD_CHOICE_FILE: u32 = 1;
+    const WTD_STATEACTION_VERIFY: u32 = 1;
+    const WTD_STATEACTION_CLOSE: u32 = 2;
+    const WTD_SAFER_FLAG: u32 = 0x100;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut file_info = WintrustFileInfo {
+        cb_struct: std::mem::size_of::<WintrustFileInfo>() as u32,
+        pcwsz_file_path: wide.as_ptr(),
+        h_file: std::ptr::null_mut(),
+        pg_known_subject: std::ptr::null(),
+    };
+    let mut data = WintrustData {
+        cb_struct: std::mem::size_of::<WintrustData>() as u32,
+        p_policy_callback_data: std::ptr::null_mut(),
+        p_sip_client_data: std::ptr::null_mut(),
+        dw_ui_choice: WTD_UI_NONE,
+        fdw_revocation_checks: WTD_REVOKE_WHOLECHAIN,
+        dw_union_choice: WTD_CHOICE_FILE,
+        p_file: &mut file_info,
+        dw_state_action: WTD_STATEACTION_VERIFY,
+        h_wvt_state_data: std::ptr::null_mut(),
+        pwsz_url_reference: std::ptr::null(),
+        dw_prov_flags: WTD_SAFER_FLAG,
+        dw_ui_context: 0,
+        p_signature_settings: std::ptr::null_mut(),
+    };
+    // SAFETY: wintrust.dll is loaded for the duration of the verify and close calls,
+    // and all pointers remain valid until WinVerifyTrust returns.
+    unsafe {
+        let lib = LoadLibraryW(windows_sys::w!("wintrust.dll"));
+        if lib.is_null() {
+            return Err(INVALID.into());
+        }
+        let proc = GetProcAddress(lib, c"WinVerifyTrust".as_ptr().cast());
+        if proc.is_null() {
+            FreeLibrary(lib);
+            return Err(INVALID.into());
+        }
+        let verify: FnWinVerifyTrust = std::mem::transmute(proc);
+        let status = verify(
+            (-1isize) as *mut c_void,
+            &WINTRUST_ACTION_GENERIC_VERIFY_V2,
+            &mut data,
+        );
+        data.dw_state_action = WTD_STATEACTION_CLOSE;
+        let _ = verify(
+            (-1isize) as *mut c_void,
+            &WINTRUST_ACTION_GENERIC_VERIFY_V2,
+            &mut data,
+        );
+        FreeLibrary(lib);
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(INVALID.into())
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct Release {
@@ -101,7 +212,10 @@ fn validate(asset: &Asset, bytes: &[u8]) -> R<()> {
     let digest = format!("sha256:{:x}", Sha256::digest(bytes));
     if bytes.len() as u64 != asset.size
         || !bytes.starts_with(b"MZ")
-        || asset.digest.as_deref() != Some(&digest)
+        || !asset
+            .digest
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(&digest))
     {
         return Err(INVALID.into());
     }
@@ -116,6 +230,9 @@ fn replace(path: &Path, asset: &Asset, bytes: &[u8]) -> R<()> {
         .write_all(bytes)
         .and_then(|_| staged.as_file().sync_all())
         .map_err(|_| WRITE)?;
+    if REQUIRE_SIGNED {
+        verify_authenticode(staged.path())?;
+    }
     let backup = path.with_extension(format!("exe.v{}.previous", env!("CARGO_PKG_VERSION")));
     if backup.exists() || backup.is_symlink() {
         return Err("Tệp dự phòng đã tồn tại. Hãy di chuyển bản sao cũ rồi thử lại.".into());
@@ -185,9 +302,19 @@ fn replace_and_launch(path: &Path, asset: &Asset, bytes: &[u8]) -> R<()> {
         .arg(digest)
         .spawn();
     if started.is_err() {
-        fs::rename(&backup, path).map_err(|_| {
-            "Không khôi phục được Orbit. Hãy đổi tên bản sao .previous về tên tệp thực thi ban đầu."
-        })?;
+        let mut restored = false;
+        for attempt in 0..5 {
+            if fs::rename(&backup, path).is_ok() {
+                restored = true;
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+        if !restored {
+            return Err("Không khôi phục được Orbit. Hãy đổi tên bản sao .previous về tên tệp thực thi ban đầu.".into());
+        }
         return Err(WRITE.into());
     }
     Ok(())
@@ -279,7 +406,7 @@ fn cleanup(path: &Path, digest: &str) -> R<()> {
     }
     hash.update(header);
     std::io::copy(&mut file, &mut hash).map_err(|_| CLEANUP)?;
-    if format!("{:x}", hash.finalize()) != digest {
+    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(digest) {
         return Err(CLEANUP.into());
     }
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
@@ -302,9 +429,18 @@ pub async fn finish_update() -> R<()> {
     let previous = PREVIOUS.lock().map_err(|_| CLEANUP)?.take();
     if let Some((path, digest)) = previous {
         for attempt in 0..5 {
-            match cleanup(&path, &digest) {
+            let p = path.clone();
+            let d = digest.clone();
+            match tokio::task::spawn_blocking(move || cleanup(&p, &d))
+                .await
+                .map_err(|_| CLEANUP.to_owned())
+                .and_then(|r| r)
+            {
                 Ok(()) => break,
-                Err(error) if attempt == 4 => return Err(error),
+                Err(error) if attempt == 4 => {
+                    *PREVIOUS.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, digest));
+                    return Err(error);
+                }
                 Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
             }
         }
@@ -401,6 +537,14 @@ mod tests {
         );
         assert!(replace(&path, a, b"MZok").is_err());
     }
+    #[test]
+    fn verify_authenticode_rejects_unsigned_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unsigned.exe");
+        fs::write(&path, b"MZnot-signed").unwrap();
+        assert!(verify_authenticode(&path).is_err());
+    }
+
     #[tokio::test]
     #[ignore = "reads public GitHub metadata only"]
     async fn live_github_metadata() {

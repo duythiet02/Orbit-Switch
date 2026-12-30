@@ -17,7 +17,7 @@ export function useUpdates() {
       if (tag && localStorage.orbitAlerts === "yes" && localStorage.orbitAlertedTag !== tag) {
         invoke("quota_status", { event: "update", left: null })
           .then(() => { localStorage.orbitAlertedTag = tag; })
-          .catch(error => setState(old => ({...old, error:String(error)})));
+          .catch(() => {});
       }
       setState(tag ? { tag } : { current: manual });
     } catch (error) {

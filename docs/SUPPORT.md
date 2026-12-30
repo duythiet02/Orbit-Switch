@@ -1,4 +1,4 @@
-<p align="center"><img src="../mark.png" width="76" alt="Orbit Switch"></p>
+<p align="center"><img src="images/logo.png" width="76" alt="Orbit Switch"></p>
 
 # Support Orbit Switch
 

@@ -48,4 +48,11 @@ From the repository root with Node.js 22 or newer, run this PowerShell command a
 node docs/press/metrics.mjs | Add-Content "$HOME/orbit-growth.csv"
 ```
 
+If GitHub rate-limits unauthenticated requests, pass a fine-grained read-only token via `ORBIT_METRICS_TOKEN`:
+
+```powershell
+$env:ORBIT_METRICS_TOKEN = "github_pat_..."
+node docs/press/metrics.mjs | Add-Content "$HOME/orbit-growth.csv"
+```
+
 Each row records UTC time, cumulative Orbit.exe downloads across public releases, stars and forks. Downloads count asset requests, not unique users or installs.

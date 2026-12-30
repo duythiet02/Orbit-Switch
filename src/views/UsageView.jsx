@@ -12,7 +12,11 @@ const fmtCost = (n) =>
     maximumFractionDigits: 5,
   });
 
-export default function UsageView({ routerUsage, onMessage }) {
+export default function UsageView({
+  routerUsage,
+  onRefreshRouter,
+  onMessage,
+}) {
   const [source, setSource] = useState("all");
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -24,12 +28,27 @@ export default function UsageView({ routerUsage, onMessage }) {
     }
   });
 
+  const mountedRef = React.useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   function scan() {
     setData(null);
     setError("");
-    invoke("usage")
-      .then(setData)
-      .catch((e) => setError(String(e)));
+    Promise.all([
+      invoke("usage"),
+      onRefreshRouter ? onRefreshRouter() : Promise.resolve(),
+    ])
+      .then(([res]) => {
+        if (mountedRef.current) setData(res);
+      })
+      .catch((e) => {
+        if (mountedRef.current) setError(String(e));
+      });
   }
 
   useEffect(scan, []);
@@ -89,7 +108,7 @@ export default function UsageView({ routerUsage, onMessage }) {
   }
 
   function applyRefPrices() {
-    const next = {};
+    const next = { ...rates };
     for (const r of rows) {
       const ref = findReferencePrice(r.id);
       if (ref) next[r.id] = [...ref.rates];
@@ -144,14 +163,16 @@ export default function UsageView({ routerUsage, onMessage }) {
           <small>{tr("Tổng lượt gọi")}</small>
           <strong>{count(totalTurns)}</strong>
           <div className="kpiSub">
-            {data?.files || 0} {tr("tệp nhật ký")}
+            {source !== "router"
+              ? `${data?.files || 0} ${tr("tệp nhật ký")}`
+              : tr("Local Router (phiên hiện tại)")}
           </div>
         </div>
         <div className="kpi">
           <small>{tr("Token đầu vào / đầu ra")}</small>
           <strong>{count(totalIn + totalOut)}</strong>
           <div className="kpiSub">
-            {tr("Vào:")} {count(totalIn)} · Ra: {count(totalOut)}
+            {tr("Vào:")} {count(totalIn)} · {tr("Ra:")} {count(totalOut)}
           </div>
         </div>
         <div className="kpi">
@@ -213,7 +234,7 @@ export default function UsageView({ routerUsage, onMessage }) {
                   tr("Đầu vào"),
                   tr("Đầu ra"),
                   tr("Đọc cache"),
-                  "Ghi cache",
+                  tr("Ghi cache"),
                 ].map((label, i) => (
                   <label key={label}>
                     {label} <small>({count(nums[i])})</small>

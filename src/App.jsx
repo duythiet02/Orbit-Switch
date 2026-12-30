@@ -23,6 +23,7 @@ import { APPS, APP_ORDER } from "./data/catalog.js";
 import AccountPlan from "./components/AccountPlan.jsx";
 import AccountsPanel from "./components/AccountsPanel.jsx";
 import AppAccountsPanel from "./components/AppAccountsPanel.jsx";
+import { GlobalCountdownBanner, useCodexResume } from "./components/CodexResume.jsx";
 import ProviderForm from "./components/ProviderForm.jsx";
 import AppView from "./views/AppView.jsx";
 import RouterView from "./views/RouterView.jsx";
@@ -45,7 +46,25 @@ export default function App() {
   const [appModes, setAppModes] = useState({});
   const [routerStatus, setRouterStatus] = useState(null);
   const [google, setGoogle] = useState(null);
+  const [agyAutoEnabled, setAgyAutoEnabled] = useState(
+    () => Number(localStorage.getItem("orbit.agy.switchThreshold")) > 0,
+  );
   const [quotaRequest, requestQuota] = useState(0);
+  const codexRefreshRef = useRef(null);
+  const codexResume = useCodexResume(
+    true,
+    () => codexRefreshRef.current?.(),
+    (status) => {
+      const target = privacy ? "••••••" : status?.last_switched_to || "";
+      const msg = target
+        ? `${tr("Đã tự chuyển sang")} ${target} ${tr("và gửi lệnh tiếp tục cho agent.")}`
+        : tr("Đã tự chuyển tài khoản và gửi lệnh tiếp tục cho agent.");
+      setNote(msg);
+      if (localStorage.orbitAlerts === "yes") {
+        invoke("quota_status", { event: "switch", left: null }).catch(() => {});
+      }
+    },
+  );
   const [privacy, setPrivacy] = useState(localStorage.orbitPrivacy === "yes");
   const togglePrivacy = () => {
     localStorage.orbitPrivacy = privacy ? "no" : "yes";
@@ -55,12 +74,19 @@ export default function App() {
     (card) => card.email === google.active,
   );
   const [focusAccounts, setFocusAccounts] = useState(0);
+  const [traySync, setTraySync] = useState(0);
+  const [formBusy, setFormBusy] = useState(false);
+  const loadSeq = useRef(0);
+  const modalRef = useRef(null);
+  const busyRef = useRef(false);
   const [quick, setQuick] = useState(null);
   const [modal, setModal] = useState(null);
   const [formDirty, setFormDirty] = useState(false);
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
+  modalRef.current = modal;
+  busyRef.current = busy;
   const trayReady = useRef(false);
 
   useEffect(() => {
@@ -80,6 +106,7 @@ export default function App() {
   }
 
   async function loadApp(targetApp = appId) {
+    const seq = ++loadSeq.current;
     setData(null);
     setError("");
     try {
@@ -87,6 +114,7 @@ export default function App() {
         app: targetApp,
         action: "read",
       });
+      if (seq !== loadSeq.current) return null;
       setData({ ...res, app: targetApp });
       setAppModes((prev) => ({
         ...prev,
@@ -94,7 +122,7 @@ export default function App() {
       }));
       return res;
     } catch (e) {
-      setError(String(e));
+      if (seq === loadSeq.current) setError(String(e));
       return null;
     }
   }
@@ -112,6 +140,28 @@ export default function App() {
         )
         .catch(() => {});
     });
+    if (localStorage.getItem("orbit.codex.autoSwitch") === "yes") {
+      Promise.all([
+        invoke("codex_resume_status"),
+        invoke("app_accounts", { app: "codex", op: "read", id: "", label: "", profile: "" }),
+      ])
+        .then(([st, accountsRes]) => {
+          const activePhase = [
+            "watching",
+            "checking",
+            "countdown",
+            "restarting",
+            "submitting",
+          ].includes(st?.phase);
+          const snapCount = (accountsRes?.list || []).filter((c) => c.has_snapshot).length;
+          if (!activePhase && snapCount >= 2) {
+            return codexResume.armAuto(true);
+          }
+        })
+        .catch((e) => {
+          setError(`${tr("Không thể khôi phục tự động chuyển tài khoản Codex:")} ${String(e)}`);
+        });
+    }
   }, []);
 
   useEffect(() => {
@@ -127,10 +177,11 @@ export default function App() {
       )
         .then(() => {
           trayReady.current = true;
+          setTraySync((n) => n + 1);
         })
         .catch((e) => setError(String(e)));
     }
-  }, [data, routerStatus?.running, lang]);
+  }, [data, routerStatus?.running, routerStatus?.config?.port, lang]);
 
   useEffect(() => {
     if (
@@ -146,6 +197,7 @@ export default function App() {
   }, [quick, section, appId, data]);
 
   function closeModal(force = false) {
+    if (!force && formBusy) return;
     if (
       !force &&
       modal?.add &&
@@ -155,24 +207,25 @@ export default function App() {
       return;
     }
     setFormDirty(false);
+    setFormBusy(false);
     setModal(null);
     setError("");
   }
 
   useEffect(() => {
     const onKey = (e) => {
-      if (e.ctrlKey && e.shiftKey && !e.repeat && !busy && !modal) {
+      if (e.ctrlKey && e.shiftKey && !e.repeat && !busy && !formBusy && !modal) {
         if (e.code === "KeyK") { e.preventDefault(); goAccounts(); }
         if (e.code === "KeyH") { e.preventDefault(); togglePrivacy(); }
       }
-      if (e.key === "Escape" && !busy && modal) closeModal();
+      if (e.key === "Escape" && !busy && !formBusy && modal) closeModal();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [busy, modal, formDirty, privacy]);
+  }, [busy, formBusy, modal, formDirty, privacy]);
 
   function goAccounts() {
-    if (busy) return;
+    if (busy || formBusy) return;
     setModal(null);
     setError("");
     setNote("");
@@ -181,25 +234,27 @@ export default function App() {
     setFocusAccounts((n) => n + 1);
   }
 
-  channel.onmessage = (id) => {
-    if (id === "accounts") {
-      goAccounts();
-      return;
-    }
-    if (id === "router-view") {
-      setModal(null);
-      setSection("router");
-      refreshRouter();
-      return;
-    }
-    if (modal || busy) {
-      setError(tr("Đóng hộp thoại hiện tại trước khi chuyển nhanh."));
-      return;
-    }
-    setSection("app");
-    setAppId("agy");
-    setQuick({ app: "agy", id });
-  };
+  useEffect(() => {
+    channel.onmessage = (id) => {
+      if (id === "accounts") {
+        goAccounts();
+        return;
+      }
+      if (id === "router-view") {
+        setModal(null);
+        setSection("router");
+        refreshRouter();
+        return;
+      }
+      if (modalRef.current || busyRef.current) {
+        setError(tr("Đóng hộp thoại hiện tại trước khi chuyển nhanh."));
+        return;
+      }
+      setSection("app");
+      setAppId("agy");
+      setQuick({ app: "agy", id });
+    };
+  }, []);
 
   async function act(action, id, targetApp = appId, snap = data) {
     setBusy(true);
@@ -217,7 +272,20 @@ export default function App() {
       }
       setFormDirty(false);
       setModal(null);
-      await loadApp(targetApp);
+      if (targetApp === appId) {
+        await loadApp(targetApp);
+      } else {
+        try {
+          const fresh = await invoke("manage", {
+            app: targetApp,
+            action: "read",
+          });
+          setAppModes((prev) => ({
+            ...prev,
+            [targetApp]: fresh.state?.mode || "official",
+          }));
+        } catch {}
+      }
       await refreshRouter();
       setNote(
         action === "delete"
@@ -265,19 +333,27 @@ export default function App() {
   }
 
   async function openHistoryFor(targetApp) {
-    const snap =
-      targetApp === appId && data
-        ? data
-        : await invoke("manage", { app: targetApp, action: "read" });
-    setAppId(targetApp);
-    setData({ ...snap, app: targetApp });
-    setModal({ history: true, targetApp, snap });
+    setBusy(true);
+    setError("");
+    try {
+      const snap =
+        targetApp === appId && data
+          ? data
+          : await invoke("manage", { app: targetApp, action: "read" });
+      setModal({ history: true, targetApp, snap });
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
   }
 
   const activeInfo = APPS[appId];
   const modalTargetApp = modal?.targetApp || appId;
   const modalTargetInfo = APPS[modalTargetApp];
-  const targetProfile = data?.profiles?.find((p) => p.id === modal?.id);
+  const targetProfile = (modal?.snap?.profiles || data?.profiles)?.find(
+    (p) => p.id === modal?.id,
+  );
 
   const pageTitle =
     section === "overview" ? tr("Tổng quan hạn mức") : section === "router"
@@ -291,7 +367,11 @@ export default function App() {
             : activeInfo.title;
 
   const pageGroup =
-    section === "app" ? tr("Ứng dụng") : tr("Định tuyến & Hệ sinh thái");
+    section === "overview"
+      ? tr("Tổng quan")
+      : section === "app"
+        ? tr("Ứng dụng")
+        : tr("Định tuyến & Hệ sinh thái");
 
   return (
     <div className={"layout" + (privacy ? " privateOrbit" : "")}>
@@ -500,12 +580,14 @@ export default function App() {
             <div className="actions">
               <button
                 title={tr("Ẩn xuống khay hệ thống")}
+                aria-label={tr("Ẩn xuống khay hệ thống")}
                 onClick={() => invoke("hide").catch((e) => setError(String(e)))}
               >
                 <PanelBottomClose />
               </button>
               <button
                 title={dark ? tr("Giao diện sáng") : tr("Giao diện tối")}
+                aria-label={dark ? tr("Giao diện sáng") : tr("Giao diện tối")}
                 onClick={() => setDark(!dark)}
               >
                 {dark ? <Sun /> : <Moon />}
@@ -514,6 +596,7 @@ export default function App() {
                 <>
                   <button
                     title={tr("Đọc lại cấu hình")}
+                    aria-label={tr("Đọc lại cấu hình")}
                     disabled={busy}
                     onClick={() => {
                       setNote("");
@@ -536,11 +619,20 @@ export default function App() {
           </div>
 
           <UpdateNotice updates={updates} />
+          <GlobalCountdownBanner
+            control={codexResume}
+            privacy={privacy}
+            showSwitching={section !== "app" || appId !== "codex"}
+          />
           {error && !modal && <div className="warn">{tr(error)}</div>}
           {note && (
             <div className="notice">
               <span>{tr(note)}</span>
-              <button onClick={() => setNote("")}>
+              <button
+                aria-label={tr("Đóng")}
+                title={tr("Đóng")}
+                onClick={() => setNote("")}
+              >
                 <X size={14} />
               </button>
             </div>
@@ -572,14 +664,19 @@ export default function App() {
             >
               <AccountsPanel
                 quotaRequest={quotaRequest}
+                traySync={traySync}
+                lang={lang}
                 privacy={privacy}
                 togglePrivacy={togglePrivacy}
                 blocked={!!modal || busy}
                 onState={setGoogle}
+                onAutoChange={setAgyAutoEnabled}
                 focus={focusAccounts}
                 hidden={section !== "app" || appId !== "agy"}
                 agyExternalGateway={
-                  appId === "agy" ? data?.state?.official === false : appModes.agy !== "official"
+                  appId === "agy"
+                    ? data?.state?.official === false
+                    : Boolean(appModes.agy && appModes.agy !== "official")
                 }
                 onResetOfficial={() => preview("official", "agy", data)}
               />
@@ -588,15 +685,33 @@ export default function App() {
                   privacy={privacy}
                   key={appId}
                   appId={appId}
+                  codexResume={codexResume}
+                  onRegisterRefresh={(fn) => {
+                    codexRefreshRef.current = fn;
+                  }}
                   onMessage={(msg) => setNote(msg)}
                 />
               )}
             </AppView>
           </div>
 
-          {section === "overview" && <QuotaDashboard google={google} privacy={privacy}
-            togglePrivacy={togglePrivacy} refreshGoogle={()=>requestQuota(n=>n+1)}
-            open={id=>{setSection("app");setAppId(id);setError("");setNote("");}}/>}
+          {section === "overview" && (
+            <QuotaDashboard
+              google={google}
+              agyAutoEnabled={agyAutoEnabled}
+              codexResume={codexResume}
+              dark={dark}
+              privacy={privacy}
+              togglePrivacy={togglePrivacy}
+              refreshGoogle={() => requestQuota((n) => n + 1)}
+              open={(id) => {
+                setSection("app");
+                setAppId(id);
+                setError("");
+                setNote("");
+              }}
+            />
+          )}
           {section === "router" && (
             <RouterView
               profiles={data?.profiles || []}
@@ -614,6 +729,7 @@ export default function App() {
           {section === "usage" && (
             <UsageView
               routerUsage={routerStatus?.usage || {}}
+              onRefreshRouter={refreshRouter}
               onMessage={(msg) => setNote(msg)}
             />
           )}
@@ -653,7 +769,7 @@ export default function App() {
             <button
               className="close ghost"
               aria-label={tr("Đóng")}
-              disabled={busy}
+              disabled={busy || formBusy}
               onClick={() => closeModal()}
             >
               <X />
@@ -667,6 +783,7 @@ export default function App() {
                 done={saveProfile}
                 onCancel={() => closeModal()}
                 onDirty={setFormDirty}
+                onBusyChange={setFormBusy}
               />
             ) : modal.history ? (
               <>

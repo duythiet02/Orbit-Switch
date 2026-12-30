@@ -38,9 +38,14 @@ async fn authorize(child: &mut tokio::process::Child, open: impl FnOnce(&str) ->
         } else if msg["id"] == 2 && initialized {
             let data = &msg["result"];
             let url = data["authUrl"].as_str().ok_or(FAILED)?;
+            let parsed = reqwest::Url::parse(url).map_err(|_| FAILED)?;
             if data["type"] != "chatgpt"
-                || !url.starts_with("https://auth.openai.com/oauth/authorize?")
-                || extract_allowed_url("codex", url).as_deref() != Some(url)
+                || parsed.scheme() != "https"
+                || parsed.host_str() != Some("auth.openai.com")
+                || !parsed.path().starts_with("/oauth/authorize")
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.port().is_some()
             {
                 return Err(FAILED.into());
             }
@@ -66,6 +71,10 @@ async fn authenticate(exe: &Path, scratch: &Path, open: impl FnOnce(&str) -> R<(
         .args(["app-server", "-c", "cli_auth_credentials_store=\"file\""])
         .current_dir(scratch)
         .env("CODEX_HOME", scratch)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_API_KEY")
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("CODEX_ACCESS_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -73,15 +82,26 @@ async fn authenticate(exe: &Path, scratch: &Path, open: impl FnOnce(&str) -> R<(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| FAILED)?;
-    let result = tokio::time::timeout(Duration::from_secs(180), authorize(&mut child, open)).await;
+    let _job = child.id().and_then(desktop::KillJob::attach_pid);
+    let login_scope = desktop::begin_login();
+    let gen = login_scope.gen();
+    let result = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(180), authorize(&mut child, open)) => {
+            res.map_err(|_| TIMEOUT.to_owned())
+        }
+        _ = desktop::wait_login_cancelled(gen) => {
+            Err("Đã hủy đăng nhập.".to_owned())
+        }
+    };
     drop(child.stdin.take());
     if tokio::time::timeout(Duration::from_secs(2), child.wait())
         .await
         .is_err()
     {
-        child.kill().await.map_err(|_| FAILED)?;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
-    result.map_err(|_| TIMEOUT)?
+    result?
 }
 
 pub(super) async fn login(
@@ -123,11 +143,15 @@ fn commit_session(
     {
         return Err(FAILED.into());
     }
+    if classify_codex_identity(&auth) == CodexIdentity::Conflict {
+        return Err(FAILED.into());
+    }
     let mut book = read_book(dir)?;
     if read_opt(&path)? != previous {
         return Err(CHANGED.into());
     }
-    preserve_live(home, dir, "codex", &mut book, None)?;
+    // Preserve outgoing account without healing/mutating live auth.json during login commit (BUG-40).
+    preserve_live_opts(home, dir, "codex", &mut book, None, false)?;
     if read_opt(&path)? != previous {
         return Err(CHANGED.into());
     }
@@ -137,15 +161,14 @@ fn commit_session(
     } else {
         label.trim()
     };
-    match app_accounts_at(
-        home,
-        dir,
-        "codex",
-        "capture",
-        &slug_id(display),
-        display,
-        profile,
-    ) {
+    let capture_id = account_id_for_live(home, &book, "codex", display);
+    if capture_id.is_empty() {
+        if read_opt(&path)? == fresh {
+            write_opt(&path, &previous)?;
+        }
+        return Err(FAILED.into());
+    }
+    match app_accounts_at(home, dir, "codex", "capture", &capture_id, display, profile) {
         Ok(value) => Ok(value),
         Err(error) => {
             if read_opt(&path)? == fresh {
@@ -154,6 +177,59 @@ fn commit_session(
             Err(error)
         }
     }
+}
+
+#[test]
+fn codex_login_commit_does_not_self_conflict_with_newer_vault_token() {
+    use base64::Engine;
+    let make_auth = |ws: &str, lr: &str, rt: &str| {
+        let claims = json!({
+            "email": "a@example.com",
+            "exp": 500,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": ws,
+                "chatgpt_user_id": "u-1"
+            }
+        });
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let jwt = format!("hdr.{b64}.sig");
+        json!({"last_refresh":lr,"tokens":{"account_id":ws,"access_token":jwt,"id_token":jwt,"refresh_token":rt}})
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = tmp.path().join("store");
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    let old_live = make_auth("ws-a", "2026-01-01T00:00:00Z", "rt-old").to_string();
+    let newer_vault = make_auth("ws-a", "2026-01-02T00:00:00Z", "rt-vault").to_string();
+    let new_login = make_auth("ws-b", "2026-01-03T00:00:00Z", "rt-new").to_string();
+    fs::write(home.join(".codex/auth.json"), &old_live).unwrap();
+    let mut book = AppAccountBook::default();
+    book.apps.insert(
+        "codex".into(),
+        vec![AppAccount {
+            id: "a@example.com".into(),
+            label: "a@example.com".into(),
+            files: SessionFiles::from([("auth.json".into(), Some(newer_vault.clone()))]),
+            ..Default::default()
+        }],
+    );
+    save_book(&dir, &book).unwrap();
+    // Must succeed without Err(CHANGED), keep newer vault token intact, and save new workspace separately.
+    commit_session(
+        home,
+        &dir,
+        "Default",
+        "a@example.com",
+        Some(old_live),
+        Some(new_login),
+    )
+    .unwrap();
+    let saved = read_book(&dir).unwrap();
+    assert_eq!(saved.apps["codex"].len(), 2);
+    assert_eq!(
+        saved.apps["codex"][0].files["auth.json"].as_deref(),
+        Some(newer_vault.as_str())
+    );
 }
 
 #[test]
@@ -186,7 +262,7 @@ fn codex_session_commit_preserves_previous_and_rejects_stale_results() {
 #[ignore = "requires installed Codex CLI"]
 async fn codex_login_url_without_browser() {
     let temp = tempfile::tempdir().unwrap();
-    let exe = find_cli("codex").unwrap();
+    let exe = find_codex_exe().unwrap();
     let result = authenticate(&exe, temp.path(), |_| Err("stop before browser".into())).await;
     assert_eq!(result.unwrap_err(), "stop before browser");
     assert!(!temp.path().join("auth.json").exists());

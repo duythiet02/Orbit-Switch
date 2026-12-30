@@ -61,7 +61,7 @@ export default function SettingsView({
         ? "orbit-backup-full.json"
         : "orbit-backup-safe.json";
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       onMessage?.(
         includeKeys
           ? tr(
@@ -102,9 +102,11 @@ export default function SettingsView({
 
   function onFileChange(e) {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => setBundleText(String(reader.result || ""));
+    reader.onerror = () => setError(tr("Không đọc được tệp JSON."));
     reader.readAsText(file);
   }
 
@@ -226,35 +228,28 @@ export default function SettingsView({
           <button className="primary" disabled={busy} onClick={handleExport}>
             <Download /> {tr("Xuất JSON")}
           </button>
-          <label
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              margin: 0,
-              cursor: "pointer",
-              padding: "7px 11px",
-              borderRadius: 8,
-              border: "1px solid var(--border)",
-              background: "var(--surface)",
-              fontSize: 13,
-              fontWeight: 560,
-            }}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => document.getElementById("orbit-bundle-file")?.click()}
           >
             <Upload size={15} /> {tr("Chọn tệp JSON")}
-            <input
-              type="file"
-              accept=".json,application/json"
-              style={{ display: "none" }}
-              onChange={onFileChange}
-            />
-          </label>
+          </button>
+          <input
+            id="orbit-bundle-file"
+            type="file"
+            accept=".json,application/json"
+            style={{ display: "none" }}
+            disabled={busy}
+            onChange={onFileChange}
+          />
           <button disabled={busy || !bundleText.trim()} onClick={handleImport}>
             <Upload /> {tr("Nhập từ ô bên dưới")}
           </button>
         </div>
 
         <textarea
+          aria-label={tr("Nội dung bản xuất Orbit (JSON)")}
           className="monoEditor"
           style={{ minHeight: 160, marginTop: 12 }}
           placeholder='{"format": "orbit-bundle-v1", ...}'

@@ -1,5 +1,5 @@
 import { tr, locale } from "../lib/i18n.js";
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowUpRight,
@@ -62,12 +62,16 @@ export default function AppView({
   const [batchBusy, setBatchBusy] = useState(false);
   const [latencies, setLatencies] = useState({});
 
+  useEffect(() => {
+    setQuery("");
+  }, [appId]);
+
   const info = APPS[appId];
   const open = appId === "open";
   const s = data?.state;
   const allCompat = (data?.profiles || []).filter((p) => compatible(appId, p));
   const list = allCompat.filter((p) => {
-    if (!query.trim()) return true;
+    if (allCompat.length < 4 || !query.trim()) return true;
     const q = query.trim().toLowerCase();
     return (
       p.name.toLowerCase().includes(q) ||
@@ -206,6 +210,7 @@ export default function AppView({
                 <div className="searchInput" style={{ width: 200 }}>
                   <Search />
                   <input
+                    aria-label={tr("Lọc kết nối...")}
                     placeholder={tr("Lọc kết nối...")}
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
@@ -353,6 +358,7 @@ export default function AppView({
                   <button
                     className="ghost"
                     title={tr("Sửa kết nối")}
+                    disabled={busy}
                     onClick={() => onEdit(p)}
                   >
                     <Settings2 />
@@ -368,6 +374,7 @@ export default function AppView({
                     <button
                       className="ghost"
                       title={tr("Xóa khỏi Orbit")}
+                      disabled={busy}
                       onClick={() => onRemove(p)}
                     >
                       <Trash2 />
@@ -418,7 +425,10 @@ export default function AppView({
                         {tr("Đang lưu trong OpenCode")}
                       </div>
                     </div>
-                    <button onClick={() => onPreview("drop:" + id)}>
+                    <button
+                      disabled={busy}
+                      onClick={() => onPreview("drop:" + id)}
+                    >
                       {tr("Gỡ")}
                     </button>
                   </div>
@@ -433,7 +443,7 @@ export default function AppView({
                   <b>{tr("Chưa có API riêng tương thích")}</b>
                   <div className="rowSub">{tr("Chưa có kết nối API.")}</div>
                 </div>
-                <button onClick={() => onAdd()}>
+                <button disabled={busy} onClick={() => onAdd()}>
                   <Plus /> {tr("Thêm khóa")}
                 </button>
               </div>
@@ -443,7 +453,11 @@ export default function AppView({
           <h3 style={{ margin: "24px 0 10px" }}>{tr("Thiết lập nhanh")}</h3>
           <div className="tiles">
             {quickPresets.map((preset) => (
-              <button key={preset.vendor} onClick={() => onAdd(preset.vendor)}>
+              <button
+                key={preset.vendor}
+                disabled={busy}
+                onClick={() => onAdd(preset.vendor)}
+              >
                 <Glyph vendor={preset.vendor} color={preset.color} />
                 <span className="tileText">
                   <b>{tr(preset.vendor)}</b>

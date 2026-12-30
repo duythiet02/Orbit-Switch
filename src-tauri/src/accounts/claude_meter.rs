@@ -25,6 +25,12 @@ fn rows(input: &Value) -> Vec<Value> {
                 .filter(|n| (0.0..=100.0).contains(n))?;
             let reset = item["resets_at"]
                 .as_u64()
+                .or_else(|| {
+                    item["resets_at"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| v as u64)
+                })
                 .filter(|v| *v > 0 && *v < 253402300800);
             Some(json!({"kind":kind,"group":"Claude","used":used,"minutes":minutes,"reset":reset}))
         })
@@ -51,7 +57,27 @@ fn record(home: &Path, dir: &Path, input: &Value) -> R<()> {
         _ => {}
     }
     let value = json!({"windows":windows,"observed":unix_secs()});
-    save(&dir.join(format!("{key}.dat")), &value)
+    save(&dir.join(format!("{key}.dat")), &value)?;
+    // Prune stale session binding files older than 14 days.
+    let cutoff = unix_secs().saturating_sub(14 * 86400);
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("session-") && s.ends_with(".dat") {
+                let stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .is_some_and(|d| d.as_secs() < cutoff);
+                if stale {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn report() -> R<()> {
@@ -108,15 +134,14 @@ pub(super) fn limits(dir: &Path, book: &AppAccountBook, card: &AppAccount, app: 
         load::<Value>(&dir.join("claude-quota").join(format!("{key}.dat")))?.ok_or(WAIT)?;
     let timestamp = value["observed"].as_u64().ok_or(WAIT)?;
     let now = unix_secs();
-    if let Some(windows) = value["windows"].as_array_mut() {
-        windows.retain(|row| {
-            row["reset"]
-                .as_u64()
-                .map_or(now.saturating_sub(timestamp) < 300, |r| r > now)
-        });
-        if windows.is_empty() {
-            return Err(WAIT.into());
-        }
+    let windows = value["windows"].as_array_mut().ok_or(WAIT)?;
+    windows.retain(|row| {
+        row["reset"]
+            .as_u64()
+            .map_or(now.saturating_sub(timestamp) < 300, |r| r > now)
+    });
+    if windows.is_empty() {
+        return Err(WAIT.into());
     }
     Ok(value)
 }
@@ -136,18 +161,32 @@ pub fn open_claude_usage(app: String, id: String) -> R<()> {
     google::browse(&card.profile, "https://claude.ai/settings/usage")
 }
 
+fn is_orbit_status_line(value: Option<&Value>) -> bool {
+    value
+        .and_then(|v| v["command"].as_str())
+        .is_some_and(|cmd| cmd.trim_end().ends_with(" --orbit-claude-quota"))
+}
+
 fn configure(home: &Path, exe: &Path, enabled: Option<bool>) -> R<bool> {
     let path = home.join(".claude/settings.json");
     let raw = read_opt(&path)?;
-    let mut settings: Value =
-        serde_json::from_str(raw.as_deref().unwrap_or("{}")).map_err(|_| CONFIG)?;
+    let stripped = raw
+        .as_deref()
+        .unwrap_or("{}")
+        .trim_start_matches('\u{feff}');
+    let trimmed = if stripped.trim().is_empty() {
+        "{}"
+    } else {
+        stripped
+    };
+    let mut settings: Value = serde_json::from_str(trimmed).map_err(|_| CONFIG)?;
     let obj = settings.as_object_mut().ok_or(CONFIG)?;
     let exe = exe.to_str().ok_or(CONFIG)?.replace('\\', "/");
     if exe.contains(['"', '`', '$', '%', '!', '\n', '\r']) {
         return Err(CONFIG.into());
     }
     let entry = json!({"type":"command","command":format!("\"{exe}\" --orbit-claude-quota")});
-    let ours = obj.get("statusLine") == Some(&entry);
+    let ours = is_orbit_status_line(obj.get("statusLine"));
     let Some(enable) = enabled else {
         return Ok(ours);
     };
@@ -200,6 +239,17 @@ mod tests {
         );
         write_opt(&path, &Some(r#"{"statusLine":{"command":"other"}}"#.into())).unwrap();
         assert_eq!(configure(home, &exe, Some(true)).unwrap_err(), EXISTS);
+        // Relocated executable still recognizes and removes Orbit's own statusLine.
+        write_opt(
+            &path,
+            &Some("\u{feff}{\"statusLine\":{\"type\":\"command\",\"command\":\"\\\"C:/Old/Orbit.exe\\\" --orbit-claude-quota\"}}".into()),
+        )
+        .unwrap();
+        assert!(configure(home, &exe, None).unwrap());
+        assert!(!configure(home, &exe, Some(false)).unwrap());
+        // Empty settings.json is treated as {}.
+        write_opt(&path, &Some("   ".into())).unwrap();
+        assert!(configure(home, &exe, Some(true)).unwrap());
     }
     #[test]
     fn meters_match_only_same_identity() {

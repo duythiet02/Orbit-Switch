@@ -35,49 +35,128 @@ pub fn buckets(v: &Value) -> Vec<Value> {
     {
         for g in groups {
             for b in g["buckets"].as_array().into_iter().flatten() {
-                if let Some(n) = b["remaining_fraction"]
-                    .as_f64()
-                    .filter(|n| (0.0..=1.0).contains(n))
-                {
-                    rows.push(json!({
-                        "group": g["name"].as_str(),
-                        "subscription": subscription,
-                        "verified_tier": verified,
-                        "id": b["id"].as_str(),
-                        "fraction": n,
-                        "name": b["name"].as_str().or(b["id"].as_str()),
-                        "window": b["window"].as_str(),
-                        "left": (100. * n).round(),
-                        "time": b["reset_time"].as_str(),
-                    }));
+                if b["disabled"] == true {
+                    continue;
                 }
+                let reset_time = b["reset_time"].as_str().filter(|s| !s.trim().is_empty());
+                let bucket_id = b["id"].as_str().filter(|s| !s.trim().is_empty());
+                let window = b["window"].as_str().filter(|s| !s.trim().is_empty());
+                let n = match b.get("remaining_fraction") {
+                    Some(raw) if !raw.is_null() => {
+                        let Some(val) = raw.as_f64().filter(|n| (0.0..=1.0).contains(n)) else {
+                            continue;
+                        };
+                        val
+                    }
+                    _ if reset_time.is_some() || (bucket_id.is_some() && window.is_some()) => 0.0,
+                    _ => continue,
+                };
+                let left = if n == 0.0 {
+                    0.0
+                } else if n < 0.01 {
+                    ((1000.0 * n).round() / 10.0).max(0.1)
+                } else {
+                    (100.0 * n).round()
+                };
+                rows.push(json!({
+                    "group": g["name"].as_str(),
+                    "subscription": subscription,
+                    "verified_tier": verified,
+                    "id": bucket_id,
+                    "fraction": n,
+                    "name": b["name"].as_str().or(bucket_id),
+                    "window": window,
+                    "left": left,
+                    "time": reset_time,
+                }));
             }
         }
     }
     rows
 }
 
-pub async fn quota(exe: &Path, home: &Path) -> R<Vec<Value>> {
-    let mut cmd = tokio::process::Command::new(exe);
+fn classify_agy_quota_error(stdout: &[u8], stderr: &[u8]) -> String {
+    let api_err = serde_json::from_slice::<Value>(stdout)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let msg = format!("{api_err}\n{}", String::from_utf8_lossy(stderr)).to_ascii_lowercase();
+    if msg.contains("tos_violation") || msg.contains("terms of service violation") {
+        "Tài khoản Antigravity bị giới hạn điều khoản dịch vụ (TOS).".into()
+    } else if msg.contains("validation_required")
+        || msg.contains("verify your account")
+        || msg.contains("verification required")
+    {
+        "Tài khoản Google cần xác minh trước khi kiểm tra hạn mức.".into()
+    } else if msg.contains("authentication required")
+        || msg.contains("not authenticated")
+        || msg.contains("not logged into antigravity")
+        || msg.contains("invalid_grant")
+    {
+        "Phiên Antigravity đã hết hạn. Hãy đăng nhập lại qua Chrome.".into()
+    } else {
+        "Không lấy được hạn mức. Kiểm tra phiên đăng nhập Google và phiên bản CLI.".into()
+    }
+}
+
+async fn run_agy_usage(mut cmd: tokio::process::Command) -> R<Vec<Value>> {
     cmd.args(["usage", "--json"])
-        .current_dir(home)
         .creation_flags(0x08000000)
         .kill_on_drop(true)
-        .stdin(std::process::Stdio::null());
-    let out = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().map_err(|_| "Không chạy được agy")?;
+    let _job = child.id().and_then(desktop::KillJob::attach_pid);
+    let _probe = child.id().map(desktop::ProbeGuard::register);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output())
         .await
         .map_err(|_| "Quá thời gian chờ")?
         .map_err(|_| "Không chạy được agy")?;
     if !out.status.success() {
-        return Err(
-            "Không lấy được hạn mức. Kiểm tra phiên đăng nhập Google và phiên bản CLI.".into(),
-        );
+        return Err(classify_agy_quota_error(&out.stdout, &out.stderr));
     }
-    let items = buckets(&serde_json::from_slice(&out.stdout).map_err(|_| "CLI không trả JSON")?);
+    let parsed: Value = serde_json::from_slice(&out.stdout).map_err(|_| "CLI không trả JSON")?;
+    if parsed
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s != "SUCCESS")
+    {
+        return Err(classify_agy_quota_error(&out.stdout, &out.stderr));
+    }
+    let items = buckets(&parsed);
     if items.is_empty() {
         return Err("Không có hạn mức dạng phần trăm trong phản hồi CLI.".into());
     }
     Ok(items)
+}
+
+pub async fn quota(exe: &Path, home: &Path) -> R<Vec<Value>> {
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.current_dir(home);
+    run_agy_usage(cmd).await
+}
+
+pub async fn quota_isolated(exe: &Path, home: &Path, unified: bool) -> R<Vec<Value>> {
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.current_dir(home)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("TMPDIR", home)
+        .env("TMP", home)
+        .env("TEMP", home)
+        .env("GEMINI_HOME", home.join(".gemini"))
+        .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+        .env("AGY_CLI_NONINTERACTIVE_HEADLESS", "1")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .env("AGY_UNIFIED_LOGIN", if unified { "1" } else { "0" })
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+        .env_remove("AGY_ADC_AUTH")
+        .env_remove("GOOGLE_GEMINI_BASE_URL")
+        .env_remove("CLOUD_CODE_URL");
+    run_agy_usage(cmd).await
 }
 
 #[tauri::command]
@@ -109,6 +188,7 @@ pub fn library(
             McpPaths {
                 home: &home,
                 local: &local,
+                roaming: &folder("APPDATA")?,
                 dir: &dir,
             },
             scope_id,
@@ -123,13 +203,35 @@ pub fn library(
 }
 
 fn valid_name(n: &str) -> bool {
+    let lower = n.to_ascii_lowercase();
     !n.is_empty()
         && n.len() <= 64
         && n.bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
         && !matches!(
-            n.to_ascii_lowercase().as_str(),
-            "con" | "aux" | "nul" | "prn"
+            lower.as_str(),
+            "con"
+                | "aux"
+                | "nul"
+                | "prn"
+                | "com1"
+                | "com2"
+                | "com3"
+                | "com4"
+                | "com5"
+                | "com6"
+                | "com7"
+                | "com8"
+                | "com9"
+                | "lpt1"
+                | "lpt2"
+                | "lpt3"
+                | "lpt4"
+                | "lpt5"
+                | "lpt6"
+                | "lpt7"
+                | "lpt8"
+                | "lpt9"
         )
 }
 
@@ -252,11 +354,11 @@ fn summarize_mcp_json(name: &str, item: &Value) -> Value {
     }
 }
 
-fn mcp_path(home: &Path, local: &Path, scope: &str) -> R<(PathBuf, &'static str)> {
+fn mcp_path(home: &Path, local: &Path, roaming: &Path, scope: &str) -> R<(PathBuf, &'static str)> {
     Ok(match scope {
         "agy" => (home.join(".gemini/config/mcp_config.json"), "json"),
         "claude_code" => (home.join(".claude.json"), "json"),
-        "claude_desktop" => (config::claude_desktop_config_path(local), "json"),
+        "claude_desktop" => (config::claude_desktop_config_path(local, roaming), "json"),
         "gemini_cli" => (home.join(".gemini/settings.json"), "json"),
         "codex" => (home.join(".codex/config.toml"), "toml"),
         _ => return Err("Phạm vi MCP không hợp lệ".into()),
@@ -267,6 +369,7 @@ fn mcp_path(home: &Path, local: &Path, scope: &str) -> R<(PathBuf, &'static str)
 pub struct McpPaths<'a> {
     pub home: &'a Path,
     pub local: &'a Path,
+    pub roaming: &'a Path,
     pub dir: &'a Path,
 }
 
@@ -278,8 +381,13 @@ pub fn mcp_at(
     content: &str,
     revision: &str,
 ) -> R<Value> {
-    let McpPaths { home, local, dir } = paths;
-    let (target_path, fmt) = mcp_path(home, local, scope)?;
+    let McpPaths {
+        home,
+        local,
+        roaming,
+        dir,
+    } = paths;
+    let (target_path, fmt) = mcp_path(home, local, roaming, scope)?;
     if target_path.parent().is_some_and(|p| p.is_symlink()) {
         return Err("Không hỗ trợ thư mục liên kết".into());
     }
@@ -407,7 +515,9 @@ pub fn mcp_at(
     let mut v: Value = if raw.is_empty() {
         json!({})
     } else {
-        serde_json::from_str(raw).map_err(|_| "MCP không phải JSON chuẩn")?
+        serde_json::from_str(raw)
+            .or_else(|_| serde_json::from_str(&config::strip_jsonc(raw)))
+            .map_err(|_| "MCP không phải JSON chuẩn")?
     };
     let obj = v.as_object_mut().ok_or("MCP sai định dạng")?;
     let servers = obj
@@ -468,7 +578,11 @@ pub fn mcp_at(
 fn parse_skill_description(text: &str) -> String {
     let trimmed = text.trim_start_matches('\u{feff}');
     if let Some(rest) = trimmed.strip_prefix("---") {
-        if let Some(end) = rest.find("---") {
+        let rest = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+            .unwrap_or(rest);
+        if let Some(end) = rest.find("\n---") {
             for line in rest[..end].lines() {
                 if let Some(val) = line.trim().strip_prefix("description:") {
                     let s = val.trim();
@@ -509,6 +623,9 @@ pub fn prompts_at(
     if op == "list" {
         let mut items = vec![];
         for (id, label, path) in specs {
+            if path.parent().is_some_and(|p| p.is_symlink()) {
+                return Err("Không hỗ trợ thư mục liên kết".into());
+            }
             let files = read(std::slice::from_ref(path))?;
             let text_val = files[0].clone().unwrap_or_default();
             let backup = dir.join(format!("prompt-{id}.undo"));
@@ -529,6 +646,9 @@ pub fn prompts_at(
         .iter()
         .find(|(id, _, _)| *id == scope)
         .ok_or("Tệp Prompt không hợp lệ")?;
+    if path.parent().is_some_and(|p| p.is_symlink()) {
+        return Err("Không hỗ trợ thư mục liên kết".into());
+    }
     let paths = [path.clone()];
     let old = read(&paths)?;
     if hash(&old) != revision {
@@ -563,7 +683,7 @@ pub fn prompts_at(
 
 pub fn library_at(
     root: &Path,
-    dir: &Path,
+    _dir: &Path,
     kind: &str,
     op: &str,
     name: &str,
@@ -573,80 +693,13 @@ pub fn library_at(
     if root.is_symlink() {
         return Err("Không hỗ trợ thư mục liên kết".into());
     }
-    if kind == "mcp" {
-        let paths = [root.join("mcp_config.json")];
-        let old = read(&paths)?;
-        let backup = dir.join("mcp.undo");
-        let raw = old[0]
-            .as_deref()
-            .unwrap_or("")
-            .trim_start_matches('\u{feff}')
-            .trim();
-        let mut v: Value = if raw.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(raw).map_err(|_| "MCP không phải JSON chuẩn")?
-        };
-        let obj = v.as_object_mut().ok_or("MCP sai định dạng")?;
-        let servers = obj
-            .entry("mcpServers")
-            .or_insert(json!({}))
-            .as_object_mut()
-            .ok_or("Danh sách MCP không hợp lệ")?;
-        if op == "list" {
-            return Ok(json!({
-                "revision": hash(&old),
-                "undo": backup.exists(),
-                "path": paths[0],
-                "items": servers.iter().map(|(n, x)| summarize_mcp_json(n, x)).collect::<Vec<_>>(),
-            }));
-        }
-        if hash(&old) != revision {
-            return Err("Danh sách đã thay đổi. Hãy tải lại.".into());
-        }
-        match op {
-            "undo" => {
-                let restored = load::<Undo>(&backup)?
-                    .ok_or("Chưa có sao lưu")?
-                    .restore(&paths, &old)?;
-                commit(&backup, &paths, &old, &restored)?;
-                return Ok(Value::Null);
-            }
-            "add" => {
-                if !valid_name(name) || servers.contains_key(name) {
-                    return Err(
-                        "Cần tên mới (chữ Latin không dấu, số, - hoặc _) chưa trùng lặp.".into(),
-                    );
-                }
-                let entry = parse_mcp_entry(content, "agy")?;
-                servers.insert(name.into(), entry);
-            }
-            "toggle" => {
-                let item = servers
-                    .get_mut(name)
-                    .filter(|v| v.is_object())
-                    .ok_or("MCP không hợp lệ")?;
-                item["disabled"] = json!(item["disabled"] != true);
-            }
-            "remove" => {
-                servers.remove(name).ok_or("Không có MCP này")?;
-            }
-            _ => return Err("Thao tác không hợp lệ".into()),
-        }
-        commit(
-            &backup,
-            &paths,
-            &old,
-            &vec![Some(serde_json::to_string_pretty(&v).unwrap() + "\n")],
-        )?;
-        return Ok(Value::Null);
-    }
     if kind != "skills" {
         return Err("Loại không hợp lệ".into());
     }
     let base = root.join("skills");
     let off = root.join("orbit-disabled-skills");
     let mut items = vec![];
+    let mut stamp_parts = vec![];
     for (folder_path, disabled) in [(&base, false), (&off, true)] {
         if folder_path.is_symlink() {
             return Err("Thư mục là liên kết".into());
@@ -661,17 +714,24 @@ pub fn library_at(
             let p = e.path();
             let n = e.file_name().to_string_lossy().into_owned();
             let skill_file = p.join("SKILL.md");
-            if !p.is_symlink() && skill_file.is_file() {
-                let desc = fs::read_to_string(&skill_file)
+            if !p.is_symlink() && !skill_file.is_symlink() && skill_file.is_file() {
+                let raw = fs::metadata(&skill_file)
                     .ok()
-                    .map(|t| parse_skill_description(&t))
+                    .filter(|m| m.len() <= 262144)
+                    .and_then(|_| fs::read_to_string(&skill_file).ok());
+                let desc = raw
+                    .as_deref()
+                    .map(parse_skill_description)
                     .unwrap_or_default();
+                let digest = raw.as_deref().map(hash).unwrap_or_default();
                 items.push(json!({"name": n, "disabled": disabled, "description": desc}));
+                stamp_parts.push((n.to_ascii_lowercase(), n, disabled, desc, digest));
             }
         }
     }
     items.sort_by_key(|x| x["name"].as_str().unwrap_or("").to_ascii_lowercase());
-    let stamp = hash(&items);
+    stamp_parts.sort();
+    let stamp = hash(&stamp_parts);
     if op == "list" {
         return Ok(json!({"items": items, "revision": stamp, "path": base}));
     }
@@ -684,45 +744,67 @@ pub fn library_at(
         return Err("Không thao tác với liên kết tượng trưng.".into());
     }
     if op == "read" {
-        let target = if active.join("SKILL.md").is_file() {
-            active.join("SKILL.md")
-        } else if disabled.join("SKILL.md").is_file() {
-            disabled.join("SKILL.md")
+        let active_file = active.join("SKILL.md");
+        let disabled_file = disabled.join("SKILL.md");
+        let (target, is_disabled) = if !active_file.is_symlink() && active_file.is_file() {
+            (active_file, false)
+        } else if !disabled_file.is_symlink() && disabled_file.is_file() {
+            (disabled_file, true)
+        } else if active_file.is_symlink() || disabled_file.is_symlink() {
+            return Err("Không thao tác với liên kết tượng trưng.".into());
         } else {
             return Err("Không tìm thấy SKILL.md".into());
         };
+        if fs::metadata(&target)
+            .map_err(|_| "Không đọc được SKILL.md")?
+            .len()
+            > 262144
+        {
+            return Err("SKILL.md vượt quá giới hạn 256 KB.".into());
+        }
         let raw = fs::read_to_string(&target).map_err(|_| "Không đọc được SKILL.md")?;
         return Ok(
-            json!({"name": name, "content": raw, "revision": stamp, "disabled": !active.exists()}),
+            json!({"name": name, "content": raw, "revision": stamp, "disabled": is_disabled}),
         );
     }
     if revision != stamp {
         return Err("Danh sách đã thay đổi. Hãy tải lại trước khi tiếp tục.".into());
     }
+    let clean_content = content.trim_start_matches('\u{feff}');
     if op == "add"
         && !active.exists()
         && !disabled.exists()
-        && content.starts_with("---")
-        && content.contains("description:")
-        && content.len() <= 262144
+        && clean_content.starts_with("---")
+        && clean_content.contains("description:")
+        && clean_content.len() <= 262144
     {
         fs::create_dir_all(&base).map_err(|_| "Không tạo được thư mục")?;
         fs::create_dir(&active).map_err(|_| "Tên đã tồn tại")?;
-        fs::write(active.join("SKILL.md"), content).map_err(|_| "Không ghi được skill")?;
+        let skill_file = active.join("SKILL.md");
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(&active).map_err(|_| "Không tạo được file tạm")?;
+        std::io::Write::write_all(&mut tmp, clean_content.as_bytes())
+            .and_then(|_| tmp.as_file().sync_all())
+            .map_err(|_| "Không ghi được skill")?;
+        tmp.persist(&skill_file)
+            .map_err(|_| "Không lưu được SKILL.md")?;
     } else if op == "update"
         && active.exists() != disabled.exists()
-        && content.starts_with("---")
-        && content.contains("description:")
-        && content.len() <= 262144
+        && clean_content.starts_with("---")
+        && clean_content.contains("description:")
+        && clean_content.len() <= 262144
     {
         let target = if active.exists() { active } else { disabled };
         let skill_file = target.join("SKILL.md");
+        if skill_file.is_symlink() {
+            return Err("Không thao tác với liên kết tượng trưng.".into());
+        }
         if !skill_file.is_file() {
             return Err("Không tìm thấy SKILL.md".into());
         }
         let mut tmp =
             tempfile::NamedTempFile::new_in(&target).map_err(|_| "Không tạo được file tạm")?;
-        std::io::Write::write_all(&mut tmp, content.as_bytes())
+        std::io::Write::write_all(&mut tmp, clean_content.as_bytes())
             .and_then(|_| tmp.as_file().sync_all())
             .map_err(|_| "Không ghi được skill")?;
         tmp.persist(&skill_file)
@@ -795,6 +877,7 @@ pub fn scan(home: &Path) -> Value {
             row[4] += 1;
         }
     }
+    let base_canon = base.canonicalize().ok();
     for d in fs::read_dir(&base).into_iter().flatten().flatten() {
         if seen.contains(&d.file_name()) {
             continue;
@@ -807,7 +890,7 @@ pub fn scan(home: &Path) -> Value {
         }
         if !p
             .canonicalize()
-            .is_ok_and(|v| base.canonicalize().is_ok_and(|b| v.starts_with(b)))
+            .is_ok_and(|v| base_canon.as_ref().is_some_and(|b| v.starts_with(b)))
         {
             continue;
         }
@@ -816,35 +899,84 @@ pub fn scan(home: &Path) -> Value {
             continue;
         };
         files += 1;
-        for line in BufReader::new(f).lines().map_while(Result::ok) {
-            if !line.contains("PLANNER_RESPONSE") {
-                continue;
+        let mut reader = BufReader::new(f);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    if !line.contains("PLANNER_RESPONSE") {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                        skipped += 1;
+                        continue;
+                    };
+                    if v["type"] != "PLANNER_RESPONSE" || v["status"] != "DONE" {
+                        continue;
+                    }
+                    let nums = [
+                        "input_tokens",
+                        "output_tokens",
+                        "cache_read_tokens",
+                        "cache_write_tokens",
+                    ]
+                    .map(|k| v[k].as_u64().unwrap_or_default());
+                    if nums == [0; 4] {
+                        continue;
+                    }
+                    let row = totals
+                        .entry(v["model"].as_str().unwrap_or("Chưa rõ model").to_owned())
+                        .or_default();
+                    for (i, n) in nums.iter().enumerate() {
+                        row[i] = row[i].saturating_add(*n);
+                    }
+                    row[4] += 1;
+                }
+                Err(_) => {
+                    skipped += 1;
+                    break;
+                }
             }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                skipped += 1;
-                continue;
-            };
-            if v["type"] != "PLANNER_RESPONSE" || v["status"] != "DONE" {
-                continue;
-            }
-            let nums = [
-                "input_tokens",
-                "output_tokens",
-                "cache_read_tokens",
-                "cache_write_tokens",
-            ]
-            .map(|k| v[k].as_u64().unwrap_or_default());
-            if nums == [0; 4] {
-                continue;
-            }
-            let row = totals
-                .entry(v["model"].as_str().unwrap_or("Chưa rõ model").to_owned())
-                .or_default();
-            for (i, n) in nums.iter().enumerate() {
-                row[i] = row[i].saturating_add(*n);
-            }
-            row[4] += 1;
         }
     }
     json!({"files": files + db_files, "db": db_files, "skipped": skipped, "totals": totals})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buckets_handles_proto3_zero_disabled_and_tiny_fractions() {
+        let payload = json!({
+            "command": {
+                "data": {
+                    "groups": [{
+                        "name": "Gemini",
+                        "buckets": [
+                            {"id": "exhausted", "window": "weekly", "reset_time": "2027-01-01T00:00:00Z"},
+                            {"id": "disabled-one", "window": "5h", "remaining_fraction": 0.5, "disabled": true},
+                            {"id": "tiny", "window": "5h", "remaining_fraction": 0.004, "reset_time": "2027-01-01T00:00:00Z"},
+                            {"id": "full-no-reset", "window": "weekly", "remaining_fraction": 1.0},
+                            {"id": "bad-neg", "window": "5h", "remaining_fraction": -0.1},
+                            {}
+                        ]
+                    }]
+                }
+            }
+        });
+        let rows = buckets(&payload);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["id"], "exhausted");
+        assert_eq!(rows[0]["fraction"], 0.0);
+        assert_eq!(rows[0]["left"], 0.0);
+        assert_eq!(rows[1]["id"], "tiny");
+        assert_eq!(rows[1]["left"], 0.4);
+        assert_eq!(rows[2]["id"], "full-no-reset");
+        assert_eq!(rows[2]["left"], 100.0);
+        assert!(rows[2]["time"].is_null());
+    }
 }

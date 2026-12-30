@@ -68,8 +68,26 @@ fn quota_and_counts() {
 fn mcp_and_skills() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path();
+    let mcp_paths = tools::McpPaths {
+        home: root,
+        local: root,
+        roaming: root,
+        dir: root,
+    };
     let call = |kind: &str, op: &str, name: &str, body: &str, rev: &str| {
-        tools::library_at(root, root, kind, op, name, body, rev)
+        if kind == "mcp" {
+            tools::mcp_at(mcp_paths, "agy", op, name, body, rev)
+        } else {
+            tools::library_at(
+                &root.join(".gemini/config"),
+                root,
+                kind,
+                op,
+                name,
+                body,
+                rev,
+            )
+        }
     };
     for (kind, body) in [
         ("mcp", "https://example.org/mcp"),
@@ -127,6 +145,7 @@ fn multi_scope_mcp_and_prompts() {
     let paths = tools::McpPaths {
         home,
         local: home,
+        roaming: home,
         dir: &dir,
     };
     // stdio MCP in Claude Code
@@ -214,6 +233,7 @@ fn full_workflow() {
     let root = dir.path();
     let call = |a: &str, action: &str, id: Option<&str>, p: Option<Profile>, state: &Value| {
         execute(
+            root,
             root,
             root,
             a,
@@ -540,16 +560,18 @@ fn accounts_codex_capture_and_quick_switch() {
     let sw2 = accounts::app_accounts_at(&home, &dir, "codex", "switch", "bob@example.com", "", "")
         .unwrap();
     assert_eq!(sw2["active_label"], "bob@example.com");
-    let op=|action:&str,id:&str|accounts::app_accounts_at(&home,&dir,"codex",action,id,"","");
-    assert!(op("remove","bob@example.com").is_err());
-    let removed=op("remove","alice@example.com").unwrap();
-    assert_eq!(removed["trash"][0]["label"],"alice@example.com");
+    let op = |action: &str, id: &str| {
+        accounts::app_accounts_at(&home, &dir, "codex", action, id, "", "")
+    };
+    assert!(op("remove", "bob@example.com").is_err());
+    let removed = op("remove", "alice@example.com").unwrap();
+    assert_eq!(removed["trash"][0]["label"], "alice@example.com");
     assert!(!removed.to_string().contains("tok-alice-secret"));
-    assert!(op("switch","alice@example.com").is_err());
-    let restored=op("restore","alice@example.com").unwrap();
-    assert_eq!(restored["trash"],json!([]));
-    assert!(op("restore","alice@example.com").is_err());
-    assert_eq!(restored["active_label"],"bob@example.com");
+    assert!(op("switch", "alice@example.com").is_err());
+    let restored = op("restore", "alice@example.com").unwrap();
+    assert_eq!(restored["trash"], json!([]));
+    assert!(op("restore", "alice@example.com").is_err());
+    assert_eq!(restored["active_label"], "bob@example.com");
     assert_eq!(
         fs::read_to_string(home.join(".codex/auth.json")).unwrap(),
         auth_b
@@ -659,6 +681,15 @@ fn accounts_gemini_cli_and_opencode_switch() {
         .unwrap()
         .contains("g1"));
 
+    let valid_book = accounts::read_book(&dir).unwrap();
+    fs::write(home.join(".gemini/oauth_creds.json"), "{broken").unwrap();
+    accounts::app_accounts_at(&home, &dir, "gemini_cli", "read", "", "", "").unwrap();
+    assert!(accounts::app_accounts_at(&home, &dir, "gemini_cli", "capture", "", "", "").is_err());
+    assert_eq!(
+        accounts::read_book(&dir).unwrap().apps["gemini_cli"][0].files,
+        valid_book.apps["gemini_cli"][0].files
+    );
+
     // OpenCode
     fs::write(
         home.join(".local/share/opencode/auth.json"),
@@ -767,4 +798,85 @@ fn local_subscription_labels_are_sanitized() {
     fs::write(home.join(".claude/.credentials.json"), "{}").unwrap();
     fs::write(home.join(".claude.json"),json!({"oauthAccount":{"emailAddress":"a@example.com","organizationType":"claude_team","hasExtraUsageEnabled":true}}).to_string()).unwrap();
     assert_eq!(accounts::detect_live(&home, "claude_code").2, "team");
+}
+
+#[test]
+fn claude_desktop_base_prefers_roaming_and_detects_msix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path().join("local");
+    let roaming = tmp.path().join("roaming");
+    let msix = local.join("Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming");
+    assert_eq!(config::claude_desktop_base(&local, &roaming), roaming);
+    fs::create_dir_all(msix.join("Claude")).unwrap();
+    fs::write(msix.join("Claude/claude_desktop_config.json"), "{}").unwrap();
+    assert_eq!(config::claude_desktop_base(&local, &roaming), msix);
+    fs::create_dir_all(roaming.join("Claude")).unwrap();
+    fs::write(roaming.join("Claude/claude_desktop_config.json"), "{}").unwrap();
+    assert_eq!(config::claude_desktop_base(&local, &roaming), roaming);
+}
+
+#[test]
+fn bom_and_env_dedup_and_quoting() {
+    assert!(config::toml(&Some("\u{feff}model = \"gpt-5\"\n".into())).is_ok());
+    let env_raw = Some("\u{feff}GEMINI_API_KEY=old1\nGEMINI_API_KEY=old2\nOTHER=1\n".into());
+    assert_eq!(
+        config::parse_env(&env_raw)
+            .get("GEMINI_API_KEY")
+            .map(String::as_str),
+        Some("old2")
+    );
+    let updated = config::upsert_env(
+        &env_raw,
+        &[("GEMINI_API_KEY", Some("val with space #hash"))],
+    )
+    .unwrap();
+    assert_eq!(
+        updated.matches("GEMINI_API_KEY=").count(),
+        1,
+        "duplicate key should be collapsed: {updated}"
+    );
+    assert!(updated.contains("GEMINI_API_KEY=\"val with space #hash\""));
+}
+
+#[test]
+fn same_origin_and_profile_id_guards() {
+    assert!(same_origin(
+        "https://api.example.com/v1",
+        "https://api.example.com/v1beta"
+    ));
+    assert!(!same_origin(
+        "https://api.example.com/v1",
+        "https://evil.example.com/v1"
+    ));
+    assert!(!same_origin(
+        "https://api.example.com",
+        "http://api.example.com"
+    ));
+    assert!(!valid_profile_id("router"));
+    assert!(!valid_profile_id("exit"));
+    assert!(!valid_profile_id("short"));
+    assert!(valid_profile_id(&uuid::Uuid::new_v4().simple().to_string()));
+}
+
+#[test]
+fn commit_restores_previous_undo_on_write_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f1 = tmp.path().join("one.json");
+    let f2 = tmp.path().join("two.json");
+    let backup = tmp.path().join("app.undo");
+    fs::write(&f1, "a0").unwrap();
+    fs::write(&f2, "b0").unwrap();
+    let paths = vec![f1.clone(), f2.clone()];
+    // First successful commit establishes baseline .undo
+    let s0 = read(&paths).unwrap();
+    let s1 = vec![Some("a1".into()), Some("b1".into())];
+    commit(&backup, &paths, &s0, &s1).unwrap();
+    let prev_backup = fs::read(&backup).unwrap();
+    // Simulate external change on f2 so commit fails after writing f1
+    fs::write(&f2, "external").unwrap();
+    let s2 = vec![Some("a2".into()), Some("b2".into())];
+    assert!(commit(&backup, &paths, &s1, &s2).is_err());
+    assert_eq!(fs::read_to_string(&f1).unwrap(), "a1");
+    assert_eq!(fs::read_to_string(&f2).unwrap(), "external");
+    assert_eq!(fs::read(&backup).unwrap(), prev_backup);
 }

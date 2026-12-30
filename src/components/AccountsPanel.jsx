@@ -18,11 +18,20 @@ import {
   Zap,
 } from "lucide-react";
 import { useAntigravitySetup } from "../lib/useAntigravitySetup.js";
-import { switchAccount } from "../lib/googleFlow.js";
-import { chooseAccount, thresholds, rotationAction, quotaLevel, nextPoll } from "../lib/quotaSwitch.js";
+import { resolveGoogleSwitchAction, switchAccount } from "../lib/googleFlow.js";
+import {
+  applyAutoSwitchToggle,
+  chooseAccount,
+  thresholds,
+  rotationAction,
+  quotaLevel,
+  nextPoll,
+} from "../lib/quotaSwitch.js";
 import AccountTools from "./AccountTools.jsx";
+import AutoSwitchToggle from "./AutoSwitchToggle.jsx";
 
 const thresholdKey = "orbit.agy.switchThreshold";
+const lastThresholdKey = "orbit.agy.lastThreshold";
 
 const loginStages = {
   "download": "Đang tải Antigravity CLI",
@@ -52,20 +61,23 @@ function quotaName(r) {
 
 export function Meter({ row: r }) {
   const reset = Date.parse(r.time),
-    expired = reset <= Date.now(),
+    hasReset = Number.isFinite(reset),
+    expired = hasReset && reset <= Date.now() && Number(r.left) < 100,
     label = quotaName(r),
-    meta = (r.group || "") + (Number.isFinite(reset) ? ` · ${fmt(reset)}` : "");
+    meta = (r.group || "") + (hasReset ? ` · ${fmt(reset)}` : "");
   return (
     <div className="quota">
       <div className="quotaTop">
         <span title={label}>{label}</span>
         {meta && <small title={meta}>{meta}</small>}
-        <strong>{expired ? tr("Đã qua kỳ") : `${r.left}%`}</strong>
+        <strong>
+          {expired ? tr("Đã đặt lại · chờ làm mới") : `${r.left}%`}
+        </strong>
       </div>
       <progress
-        className={r.left < 20 ? "low" : ""}
+        className={!expired && r.left < 20 ? "low" : ""}
         max="100"
-        value={expired ? 0 : r.left}
+        value={expired ? 100 : r.left}
       />
     </div>
   );
@@ -73,8 +85,11 @@ export function Meter({ row: r }) {
 
 export default function AccountsPanel({
   quotaRequest,
+  traySync = 0,
+  lang,
   privacy, togglePrivacy, blocked,
   onState,
+  onAutoChange,
   focus,
   hidden,
   agyExternalGateway,
@@ -91,14 +106,16 @@ export default function AccountsPanel({
   const box = useRef(null);
   const tools = useRef(null);
   const failures = useRef(0);
+  const switchPendingRef = useRef(false);
   const [options, configure] = useState(() => ({
     background: localStorage.orbitBackground === "yes",
     rotation: localStorage.orbitRotation === "yes",
+    hotSwitch: localStorage.orbitHotSwitch === "yes",
     alerts: localStorage.orbitAlerts === "yes",
     model: localStorage.orbitModel || "",
   }));
   const change = (key, value) => {
-    const storage = {background:"orbitBackground",rotation:"orbitRotation",alerts:"orbitAlerts",model:"orbitModel"};
+    const storage = {background:"orbitBackground",rotation:"orbitRotation",hotSwitch:"orbitHotSwitch",alerts:"orbitAlerts",model:"orbitModel"};
     if(key==="background" && !value) {
       localStorage.removeItem("orbitRotation");
       configure(old=>({...old,rotation:false}));
@@ -112,9 +129,13 @@ export default function AccountsPanel({
   };
   const currentCard = data.list.find(c => c.email === data.active);
   const prior = useRef(null);
+  const pendingProbe = useRef(false);
   useEffect(() => {
     const level = quotaLevel(currentCard);
-    report("tray",level);
+    report("tray", level);
+  }, [data, traySync, lang]);
+  useEffect(() => {
+    const level = quotaLevel(currentCard);
     const last = prior.current;
     if (last?.email && !data.active && data.cli_found && !data.notice) report("login");
     if (level != null) {
@@ -128,6 +149,23 @@ export default function AccountsPanel({
     const value = Number(localStorage.getItem(thresholdKey));
     return thresholds.includes(value) ? value : 0;
   });
+  useEffect(() => {
+    onAutoChange?.(threshold > 0);
+  }, [threshold, onAutoChange]);
+  const savedSnapCount = data.list.filter((c) => c.has_snapshot).length;
+  const toggleAutoSwitch = (enabled) => {
+    const result = applyAutoSwitchToggle(
+      localStorage,
+      options,
+      threshold,
+      enabled,
+      thresholdKey,
+      lastThresholdKey,
+    );
+    configure(result.options);
+    setThreshold(result.threshold);
+    if (enabled && !running.current && data.active) refresh(false, false);
+  };
   const lastAttempt = useRef(0);
   const running = useRef(false);
   const [watchDesktop, watch] = useState(0);
@@ -154,16 +192,18 @@ export default function AccountsPanel({
     profile = "",
     subscription = null,
   ) => {
-    const switching = op === "quick_switch" || op === "background_switch";
+    const automatic = op === "auto_switch" || op === "background_switch";
+    const switching = op === "quick_switch" || automatic;
     const result = await invoke("google_accounts", {
       op,
       email,
       profile,
       subscription,
       expected: switching ? data.active : null,
+      hotSwitch: automatic && !!options.hotSwitch,
     }).catch(e => {
       if (switching) {
-        if (/^(Đã hoãn chuyển nền|Smart Safe Switch)/.test(String(e))) lastAttempt.current = 0;
+        if (automatic && /^(Đã hoãn chuyển nền|Đã hoãn chuyển nhanh|Smart Safe Switch)/.test(String(e))) lastAttempt.current = 0;
         else report("failed");
       }
       throw e;
@@ -191,14 +231,20 @@ export default function AccountsPanel({
 
   const refresh = (reuseRecent = false, automatic = false) =>
     run(tr("Đang cập nhật…"), async () => {
-      const d = await call();
+      let d;
+      try {
+        d = await call();
+      } catch (e) {
+        failures.current++;
+        throw e;
+      }
       const current = d.list.find((c) => c.email === d.active);
       const age = Date.now() / 1000 - current?.at;
       if (reuseRecent === true && current?.rows?.length && age >= 0 && age < 60) return;
       if (!d.active) return;
       let fresh;
       try {
-        fresh = await call("refresh", d.active);
+        fresh = await call(automatic ? "refresh_auto" : "refresh", d.active);
         failures.current = 0;
       } catch(e) {
         failures.current++;
@@ -206,8 +252,25 @@ export default function AccountsPanel({
       }
       const background = outside.current || document.hidden || !document.hasFocus();
       const action = rotationAction({automatic,eligible:eligible.current,background,options,
-        expected:data.active,actual:fresh.active,lastAttempt:lastAttempt.current});
+        expected:d.active,actual:fresh.active,lastAttempt:lastAttempt.current});
       if (!action) return;
+      const freshSource = fresh.list.find((c) => c.email === fresh.active);
+      const freshLevel = quotaLevel(freshSource);
+      if (freshLevel != null && freshLevel <= threshold) {
+        const nowSec = Date.now() / 1000;
+        const staleBackup = fresh.list.some(
+          (c) =>
+            c.has_snapshot &&
+            c.email !== fresh.active &&
+            (c.group || "") === (freshSource?.group || "") &&
+            !(nowSec - c.at <= 90),
+        );
+        if (staleBackup) {
+          try {
+            fresh = await call("refresh", d.active);
+          } catch {}
+        }
+      }
       const target = chooseAccount(fresh, threshold, Date.now(), options.model);
       if (!target) return;
       lastAttempt.current = Date.now();
@@ -276,13 +339,15 @@ export default function AccountsPanel({
   }
 
   useEffect(() => {
-    const returned = wasHidden.current && !hidden;
+    if (wasHidden.current && !hidden) pendingProbe.current = true;
     wasHidden.current = hidden;
     if (data.active && watchDesktop) {
       watch(0);
       return;
     }
     if (!data.desktop_found || busy || hidden || agyExternalGateway) return;
+    const returned = pendingProbe.current;
+    pendingProbe.current = false;
     let cancelled = false;
     let probing = false;
     let timer;
@@ -327,8 +392,14 @@ export default function AccountsPanel({
       const list = await invoke("chrome_profiles");
       if (!list.length) throw tr("Hãy tạo hồ sơ trong Chrome trước.");
       setProfiles(list);
+      const existingCard = email
+        ? data.list.find((c) => c.email.toLowerCase() === email.toLowerCase())
+        : null;
       const match =
-        list.find((p) => p.email?.toLowerCase() === email) || list[0];
+        (existingCard?.profile &&
+          list.find((p) => p.id === existingCard.profile)) ||
+        list.find((p) => p.email?.toLowerCase() === email.toLowerCase()) ||
+        list[0];
       form({ id: match.id, email: email || match.email || "", fixed: !!email });
     });
   }
@@ -382,13 +453,42 @@ export default function AccountsPanel({
     });
   }
 
-  function handleSwitchClick(card) {
+  async function handleSwitchClick(card) {
     if (card.has_snapshot) {
       quickSwitch(card);
-    } else if (card.profile) {
-      loginTarget({ email: card.email, profile: card.profile });
-    } else {
-      link(card.email);
+      return;
+    }
+    if (running.current || switchPendingRef.current) return;
+    switchPendingRef.current = true;
+    try {
+      // Re-read saved state before opening Chrome so stale UI or read errors never trigger unnecessary re-login (BUG-33).
+      const resolved = await resolveGoogleSwitchAction(card, () =>
+        invoke("google_accounts", {
+          op: "read",
+          email: "",
+          profile: "",
+          subscription: null,
+          expected: null,
+          hotSwitch: false,
+        }),
+      );
+      if (resolved.fresh) publish(resolved.fresh);
+      if (resolved.action === "switch") {
+        quickSwitch(resolved.card);
+      } else if (resolved.action === "login") {
+        loginTarget(resolved.target);
+      } else if (resolved.action === "link") {
+        link(resolved.email);
+      } else if (resolved.action === "error") {
+        fail(
+          resolved.error ||
+            tr("Không kiểm tra được trạng thái tài khoản lúc này. Hãy thử lại."),
+        );
+      } else {
+        fail(tr("Tài khoản này chưa có trong danh sách hiện tại."));
+      }
+    } finally {
+      switchPendingRef.current = false;
     }
   }
 
@@ -471,24 +571,52 @@ export default function AccountsPanel({
           </button>
         </div>
       </div>
-      {data.active && !agyExternalGateway && (
-        <label className="googleStatus quotaSwitch">
-          <ArrowRightLeft size={14} />
-          {tr("Tự chuyển khi còn")}
-          <select disabled={!!busy || !!edit || !!confirm} value={threshold}
-            aria-label={tr("Tự chuyển khi còn")}
-            onChange={(e) => {
-              const value = Number(e.target.value);
-              if (!thresholds.includes(value)) return;
-              localStorage.setItem(thresholdKey, String(value));
-              setThreshold(value);
-            }}>
-            {thresholds.map((value) => (
-              <option key={value} value={value}>{value ? "≤ " + value + "%" : tr("Tắt")}</option>
-            ))}
-          </select>
-          {threshold > 0 && <small>{tr("Kiểm tra mỗi 5 phút khi mở mục này · Dùng phiên đã lưu với hạn mức trong 1 giờ qua")}</small>}
-        </label>
+      {data.list.length > 0 && !agyExternalGateway && (
+        <AutoSwitchToggle
+          checked={threshold > 0}
+          disabled={!!busy || !!edit || !!confirm}
+          title={tr("Tự động chuyển tài khoản")}
+          switchLabel={tr("Tự động chuyển tài khoản")}
+          badge={threshold > 0 ? tr("Đang bật") : tr("Đang tắt")}
+          subtitle={
+            threshold > 0
+              ? savedSnapCount < 2
+                ? tr("Cần lưu phiên ít nhất 2 tài khoản để tự chuyển.")
+                : `${tr("Tự làm mới 2 phút (45s khi ≤ 20%)")} · ${
+                    options.hotSwitch
+                      ? tr("Chỉ chuyển phiên CLI khi Antigravity không có tiến trình xử lý tác vụ.")
+                      : tr("Chuyển nền khi đã đóng Antigravity và agy")
+                  }`
+              : tr("Gạt bật để tự làm mới quota & gói, tự chuyển sang tài khoản còn nhiều hạn mức nhất khi rảnh.")
+          }
+          onChange={toggleAutoSwitch}
+        >
+          {threshold > 0 && (
+            <label>
+              <span>{tr("Khi còn")}</span>
+              <select
+                disabled={!!busy || !!edit || !!confirm}
+                value={threshold}
+                aria-label={tr("Tự chuyển khi còn")}
+                onChange={(e) => {
+                  const value = Number(e.target.value);
+                  if (!thresholds.includes(value) || value === 0) return;
+                  localStorage.setItem(thresholdKey, String(value));
+                  localStorage.setItem(lastThresholdKey, String(value));
+                  setThreshold(value);
+                }}
+              >
+                {thresholds
+                  .filter((value) => value > 0)
+                  .map((value) => (
+                    <option key={value} value={value}>
+                      ≤ {value}%
+                    </option>
+                  ))}
+              </select>
+            </label>
+          )}
+        </AutoSwitchToggle>
       )}
       <SafeSwitch app="agy" busy={busy} />
       {!edit && !confirm && <AccountTools toolsRef={tools} data={data} busy={busy}
@@ -541,6 +669,12 @@ export default function AccountsPanel({
             )}
           </div>
           {login.percent != null && <b>{login.percent}%</b>}
+          <button
+            type="button"
+            onClick={() => invoke("cancel_login").catch(() => {})}
+          >
+            {tr("Hủy")}
+          </button>
         </div>,
         document.body,
       )}
@@ -630,9 +764,12 @@ export default function AccountsPanel({
           <b>{privacy ? "••••••" : confirm.email}</b>
           <p>{tr("Có thể khôi phục trong 7 ngày.")}</p>
           <footer>
-            <button onClick={() => ask(null)}>{tr("Hủy")}</button>
+            <button disabled={!!busy} onClick={() => ask(null)}>
+              {tr("Hủy")}
+            </button>
             <button
               className="primary"
+              disabled={!!busy}
               onClick={() =>
                 run(tr("Đang gỡ…"), async () => {
                   await call("remove", confirm.email);
@@ -648,11 +785,11 @@ export default function AccountsPanel({
         <>
           {!none && (
             <div className="accountgrid">
-              {data.list.map((card) => {
+              {data.list.map((card, idx) => {
                 const current = card.email === data.active;
                 return (
                   <section
-                    key={card.email}
+                    key={`${card.email}-${idx}`}
                     className={"account" + (current ? " current" : "")}
                   >
                     <div className="identity">
@@ -755,6 +892,12 @@ export default function AccountsPanel({
                     </div>
                     <div className="actions">
                       <button
+                        className={card.has_snapshot ? "ghost" : ""}
+                        title={
+                          card.has_snapshot
+                            ? tr("Chỉ dùng khi phiên hết hạn hoặc cần đổi hồ sơ Chrome")
+                            : undefined
+                        }
                         disabled={!!busy}
                         onClick={() => handleRelogin(card)}
                       >

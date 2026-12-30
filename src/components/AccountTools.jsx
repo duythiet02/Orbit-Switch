@@ -1,9 +1,9 @@
 import React, { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { language, locale } from "../lib/i18n.js";
+import { FolderOpen } from "lucide-react";
+import { locale, tr } from "../lib/i18n.js";
 import { forecast, quotaLevel, chooseAccount } from "../lib/quotaSwitch.js";
 
-const t = (en, vi) => (language === "vi" ? vi : en);
 const date = (ms) =>
   new Date(ms).toLocaleString(locale(), {
     month: "short",
@@ -25,24 +25,41 @@ export default function AccountTools({
 }) {
   const [path, setPath] = useState("");
   const [launching, setLaunching] = useState(false);
+  const [browsing, setBrowsing] = useState(false);
   const [status, setStatus] = useState("");
   const source = data.list.find((c) => c.email === data.active);
   const models = [...new Set(source?.rows.map((r) => r.group).filter(Boolean))];
   const target = chooseAccount(data, 25, Date.now(), options.model);
   const events = {
-    login: t("Signed in", "Đăng nhập"),
-    switch: t("Switched", "Đã chuyển"),
-    failed: t("Switch failed", "Chuyển thất bại"),
-    expired: t("Session not verified", "Chưa xác minh được phiên"),
-    pending: t("Switch not confirmed", "Chưa xác nhận chuyển"),
-    remove: t("Removed", "Đã gỡ"),
-    restore: t("Restored", "Khôi phục"),
+    login: tr("Đăng nhập"),
+    switch: tr("Đã chuyển"),
+    failed: tr("Chuyển thất bại"),
+    expired: tr("Chưa xác minh được phiên"),
+    pending: tr("Chưa xác nhận chuyển"),
+    remove: tr("Đã gỡ"),
+    restore: tr("Khôi phục"),
   };
+  async function browseFolder() {
+    if (busy || browsing) return;
+    setBrowsing(true);
+    setStatus("");
+    try {
+      const picked = await invoke("pick_folder", {
+        initial: path.trim() || null,
+      });
+      if (picked) setPath(picked);
+    } catch (e) {
+      setStatus(String(e));
+    } finally {
+      setBrowsing(false);
+    }
+  }
   async function launch() {
     setLaunching(true);
+    setStatus("");
     try {
       await invoke("launch_project", { path: path.trim() });
-      setStatus(t("Codex started", "Đã mở Codex"));
+      setStatus("Đã mở Codex");
     } catch (e) {
       setStatus(String(e));
     } finally {
@@ -52,12 +69,12 @@ export default function AccountTools({
   return (
     <details ref={toolsRef} className="accountTools">
       <summary>
-        {t("Account tools", "Công cụ tài khoản")} · Ctrl + Shift + K
+        {tr("Công cụ tài khoản")} · Ctrl + Shift + K
       </summary>
       <div className="toolsRow">
         <label>
           <input type="checkbox" checked={privacy} onChange={togglePrivacy} />
-          {t("Hide identities", "Ẩn danh tính")} · Ctrl + Shift + H
+          {tr("Ẩn danh tính")} · Ctrl + Shift + H
         </label>
         {["background", "alerts"].map((key) => (
           <label key={key}>
@@ -68,20 +85,29 @@ export default function AccountTools({
               onChange={(e) => change(key, e.target.checked)}
             />
             {key === "background"
-              ? t("Background refresh", "Cập nhật nền")
-              : t("Windows alerts", "Thông báo Windows")}
+              ? tr("Cập nhật nền")
+              : tr("Thông báo Windows")}
           </label>
         ))}
         {options.background && <label><input type="checkbox" disabled={!!busy}
           checked={options.rotation} onChange={e=>change("rotation",e.target.checked)}/>
-          {t("Allow background switching when Antigravity and agy are closed","Cho phép chuyển nền khi đã đóng Antigravity và agy")}</label>}
+          {tr("Cho phép chuyển nền khi đã đóng Antigravity và agy")}</label>}
+        <label>
+          <input
+            type="checkbox"
+            disabled={!!busy}
+            checked={!!options.hotSwitch}
+            onChange={(e) => change("hotSwitch", e.target.checked)}
+          />
+          {tr("Chỉ chuyển phiên CLI khi Antigravity không có tiến trình xử lý tác vụ.")}
+        </label>
         <select
-          aria-label={t("Quota group", "Nhóm hạn mức")}
+          aria-label={tr("Nhóm hạn mức")}
           value={options.model}
           disabled={!!busy}
           onChange={(e) => change("model", e.target.value)}
         >
-          <option value="">{t("All models", "Tất cả mô hình")}</option>
+          <option value="">{tr("Tất cả mô hình")}</option>
           {options.model && !models.includes(options.model) && (
             <option disabled>{options.model}</option>
           )}
@@ -91,20 +117,17 @@ export default function AccountTools({
         </select>
       </div>
       <p>
-        {t(
-          "Rotation stays within the same group. Blank groups match each other. Alerts use 20%, 10% and 5%.",
-          "Chỉ chuyển trong cùng nhóm, kể cả nhóm để trống. Cảnh báo ở 20%, 10% và 5%.",
-        )}
+        {tr("Chỉ chuyển trong cùng nhóm, kể cả nhóm để trống. Cảnh báo ở 20%, 10% và 5%.")}
       </p>
       <p>
-        {data.cli_found ? "CLI ✓" : t("CLI missing", "Thiếu CLI")} ·{" "}
+        {data.cli_found ? "CLI ✓" : tr("Thiếu CLI")} ·{" "}
         {data.desktop_found
           ? "Desktop ✓"
-          : t("Desktop not detected", "Chưa tìm thấy Desktop")}{" "}
+          : tr("Chưa tìm thấy Desktop")}{" "}
         ·{" "}
         {data.active
-          ? t("Signed in", "Đã đăng nhập")
-          : t("Verify sign-in", "Cần xác minh")}
+          ? tr("Đã đăng nhập")
+          : tr("Cần xác minh")}
       </p>
       {data.list.map((c, i) => {
         const duplicate = data.list.some((other, j) => j !== i && other.email.trim().toLowerCase() === c.email.trim().toLowerCase());
@@ -112,26 +135,26 @@ export default function AccountTools({
           end = forecast(c);
         return (
           <div key={c.email + i} className="toolsRow toolAccount">
-            {duplicate && <strong>{t("Duplicate account", "Tài khoản trùng")}</strong>}
+            {duplicate && <strong>{tr("Tài khoản trùng")}</strong>}
             <b>{privacy ? "#" + (i + 1) : c.email}</b>
             <span>
               {c.profile_ok
                 ? "Chrome ✓"
-                : t("Check Chrome profile", "Kiểm tra hồ sơ Chrome")}
+                : tr("Kiểm tra hồ sơ Chrome")}
             </span>
             <span>
               {c.has_snapshot
-                ? t("Saved", "Đã lưu")
-                : t("No saved session", "Chưa lưu phiên")}
+                ? tr("Đã lưu")
+                : tr("Chưa lưu phiên")}
             </span>
             <span>
               {level == null
-                ? t("Refresh needed", "Cần cập nhật")
+                ? tr("Cần cập nhật")
                 : level + "%"}
             </span>
             {end && (
               <span>
-                ≈ {t("Empty by ", "Hết lúc ")}
+                ≈ {tr("Hết lúc")}{" "}
                 {date(end)}
               </span>
             )}
@@ -150,18 +173,18 @@ export default function AccountTools({
                 <input
                   name="group"
                   maxLength={32}
-                  aria-label={t("Group", "Nhóm")}
-                  placeholder={t("Group", "Nhóm")}
+                  aria-label={tr("Nhóm")}
+                  placeholder={tr("Nhóm")}
                   defaultValue={c.group}
                 />
-                <button disabled={!!busy}>{t("Save", "Lưu")}</button>
+                <button disabled={!!busy}>{tr("Lưu")}</button>
               </form>
             )}
             {!privacy && c.has_snapshot && c.email !== data.active && (
               <button disabled={!!busy} onClick={() => switchTo(c)}>
                 {target === c
-                  ? t("Switch to recommended", "Chuyển sang đề xuất")
-                  : t("Quick switch", "Chuyển nhanh")}
+                  ? tr("Chuyển sang đề xuất")
+                  : tr("Chuyển nhanh")}
               </button>
             )}
           </div>
@@ -171,7 +194,7 @@ export default function AccountTools({
         <>
           <details>
             <summary>
-              {t("Recycle bin · 7 days", "Thùng rác · 7 ngày")} (
+              {tr("Thùng rác · 7 ngày")} (
               {data.trash?.length || 0})
             </summary>
             {data.trash?.map((c) => (
@@ -181,46 +204,52 @@ export default function AccountTools({
                   disabled={!!busy}
                   onClick={() => action("restore", c.email)}
                 >
-                  {t("Restore", "Khôi phục")}
+                  {tr("Khôi phục")}
                 </button>
               </div>
             ))}
           </details>
           <details>
             <summary>
-              {t("Account history", "Lịch sử tài khoản")} (
+              {tr("Lịch sử tài khoản")} (
               {data.history?.length || 0})
             </summary>
             {data.history?.map((h, i) => (
               <p key={i}>
-                {date(h.at * 1000)} · {events[h.event]} · {h.email}
+                {date(h.at * 1000)} · {events[h.event] || h.event} · {h.email}
               </p>
             ))}
           </details>
           <details>
             <summary>
-              {t("Codex CLI project profiles", "Hồ sơ dự án Codex CLI")}
+              {tr("Hồ sơ dự án Codex CLI")}
             </summary>
             <p>
-              {t(
-                "One separate Codex home per local folder. Sign in separately on first use. Only open trusted projects.",
-                "Mỗi thư mục có cấu hình Codex riêng. Đăng nhập riêng lần đầu. Chỉ mở dự án đáng tin cậy.",
-              )}
+              {tr("Mỗi thư mục có cấu hình Codex riêng. Đăng nhập riêng lần đầu. Chỉ mở dự án đáng tin cậy.")}
             </p>
             <div className="toolsRow">
               <input
-                aria-label={t("Project folder", "Thư mục dự án")}
-                placeholder={t("Full local folder path", "Đường dẫn đầy đủ")}
+                aria-label={tr("Thư mục dự án")}
+                placeholder={tr("Đường dẫn đầy đủ")}
                 value={path}
                 onChange={(e) => setPath(e.target.value)}
               />
               <button
+                type="button"
+                className="browseBtn"
+                title={tr("Chọn thư mục dự án")}
+                disabled={browsing || !!busy}
+                onClick={browseFolder}
+              >
+                <FolderOpen size={13} /> {tr("Chọn…")}
+              </button>
+              <button
                 disabled={!path.trim() || launching || !!busy}
                 onClick={launch}
               >
-                {t("Launch Codex", "Mở Codex")}
+                {tr("Mở Codex")}
               </button>
-              <span role="status">{status}</span>
+              <span role="status">{tr(status)}</span>
             </div>
           </details>
         </>

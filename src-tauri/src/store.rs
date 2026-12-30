@@ -14,15 +14,37 @@ fn protect(data: &[u8], seal: bool) -> R<Vec<u8>> {
     let mut out = CRYPT_INTEGER_BLOB::default();
     unsafe {
         let ok = if seal {
-            CryptProtectData(&input, null(), null(), null(), null(), 1, &mut out)
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
         } else {
-            CryptUnprotectData(&input, null_mut(), null(), null(), null(), 1, &mut out)
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
         };
         if ok == 0 {
             return Err("Windows không mở được kho dữ liệu của người dùng.".into());
         }
-        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-        LocalFree(out.pbData.cast());
+        let bytes = if out.cbData == 0 || out.pbData.is_null() {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec()
+        };
+        if !out.pbData.is_null() {
+            LocalFree(out.pbData.cast());
+        }
         Ok(bytes)
     }
 }
@@ -70,8 +92,11 @@ pub fn read(paths: &[PathBuf]) -> R<Files> {
         })
         .collect()
 }
-pub fn hash(v: &impl Serialize) -> String {
-    format!("{:x}", Sha256::digest(serde_json::to_vec(v).unwrap()))
+pub fn hash(v: &(impl Serialize + ?Sized)) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(v).unwrap_or_default())
+    )
 }
 #[derive(Serialize, Deserialize)]
 pub struct Undo {
@@ -139,6 +164,7 @@ pub fn commit(backup: &Path, paths: &[PathBuf], old: &Files, new: &Files) -> R<(
             previous.extend(last.previous.into_iter().take(8));
         }
     }
+    let prev_backup = fs::read(backup).ok();
     save(
         backup,
         &Undo {
@@ -163,10 +189,22 @@ pub fn commit(backup: &Path, paths: &[PathBuf], old: &Files, new: &Files) -> R<(
             write(p, new[i].as_deref().map(str::as_bytes))
         });
         if let Err(e) = result {
+            let mut rollback_ok = true;
             for j in (0..i).rev() {
-                if old[j] != new[j] && read(&paths[j..=j])?[0] == new[j] {
-                    write(&paths[j], old[j].as_deref().map(str::as_bytes))?;
+                if old[j] != new[j] {
+                    match read(&paths[j..=j]) {
+                        Ok(live) if live[0] == new[j] => {
+                            if write(&paths[j], old[j].as_deref().map(str::as_bytes)).is_err() {
+                                rollback_ok = false;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => rollback_ok = false,
+                    }
                 }
+            }
+            if rollback_ok {
+                let _ = write(backup, prev_backup.as_deref());
             }
             return Err(e);
         }

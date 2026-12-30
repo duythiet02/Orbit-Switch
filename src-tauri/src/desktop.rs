@@ -1,12 +1,326 @@
 use super::*;
+#[cfg(test)]
+use std::time::Duration;
 use std::{
-    os::windows::io::{FromRawHandle, OwnedHandle},
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    collections::HashSet,
+    ffi::c_void,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex,
+    },
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub static ENGLISH: AtomicBool = AtomicBool::new(true);
+static OWNED_PROBES: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+static LOGIN_GEN: AtomicU64 = AtomicU64::new(0);
+static LOGIN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LOGIN_CANCELLED_GEN: AtomicU64 = AtomicU64::new(0);
+static LOGIN_CANCEL: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub struct LoginScope(u64);
+impl LoginScope {
+    pub fn gen(&self) -> u64 {
+        self.0
+    }
+}
+impl Drop for LoginScope {
+    fn drop(&mut self) {
+        if LOGIN_GEN.load(Ordering::Acquire) == self.0 {
+            LOGIN_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+}
+pub fn begin_login() -> LoginScope {
+    let gen = LOGIN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    LOGIN_ACTIVE.store(true, Ordering::Release);
+    LoginScope(gen)
+}
+pub fn login_in_progress() -> bool {
+    LOGIN_ACTIVE.load(Ordering::Acquire)
+}
+pub fn cancel_login_signal() {
+    if LOGIN_ACTIVE.load(Ordering::Acquire) {
+        let gen = LOGIN_GEN.load(Ordering::Acquire);
+        LOGIN_CANCELLED_GEN.store(gen, Ordering::Release);
+        LOGIN_CANCEL.notify_waiters();
+    }
+}
+pub async fn wait_login_cancelled(gen: u64) {
+    loop {
+        if LOGIN_CANCELLED_GEN.load(Ordering::Acquire) >= gen {
+            return;
+        }
+        let notified = LOGIN_CANCEL.notified();
+        if LOGIN_CANCELLED_GEN.load(Ordering::Acquire) >= gen {
+            return;
+        }
+        notified.await;
+    }
+}
+
+pub struct KillJob(#[allow(dead_code)] OwnedHandle);
+impl KillJob {
+    pub fn attach_pid(pid: u32) -> Option<Self> {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::{
+                JobObjects::{
+                    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                },
+                Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE},
+            },
+        };
+        // SAFETY: job and process handles are valid for the duration of their respective calls.
+        unsafe {
+            let raw_job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if raw_job.is_null() {
+                return None;
+            }
+            let job = OwnedHandle::from_raw_handle(raw_job);
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) == 0
+            {
+                return None;
+            }
+            let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if proc.is_null() {
+                return None;
+            }
+            let assigned = AssignProcessToJobObject(job.as_raw_handle(), proc);
+            CloseHandle(proc);
+            if assigned == 0 {
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+}
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationProcess(
+        process_handle: *mut c_void,
+        process_information_class: u32,
+        process_information: *mut c_void,
+        process_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+    fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+}
+
+pub(crate) fn query_command_line(handle: *mut c_void) -> Option<String> {
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+    let mut size = 4096usize;
+    for _ in 0..3 {
+        let mut buf = vec![0u64; size.div_ceil(8)];
+        let byte_len = buf.len() * 8;
+        let mut ret_len = 0u32;
+        // SAFETY: buf is 8-byte aligned and lives for the entire call.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                byte_len as u32,
+                &mut ret_len,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_TOO_SMALL {
+            let needed = ret_len as usize;
+            if needed == 0 || needed > 65536 {
+                return None;
+            }
+            size = needed.max(size.saturating_mul(2)).min(65536);
+            continue;
+        }
+        if status < 0 || byte_len < std::mem::size_of::<UnicodeString>() {
+            return None;
+        }
+        // SAFETY: status >= 0 guarantees buf begins with a valid UNICODE_STRING pointing inside buf.
+        unsafe {
+            let us = &*(buf.as_ptr().cast::<UnicodeString>());
+            if us.buffer.is_null() || us.length == 0 || us.length % 2 != 0 {
+                return Some(String::new());
+            }
+            let base = buf.as_ptr().cast::<u8>() as usize;
+            let ptr = us.buffer as usize;
+            let len_bytes = us.length as usize;
+            if ptr < base || ptr.saturating_add(len_bytes) > base.saturating_add(byte_len) {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts(us.buffer, len_bytes / 2);
+            return Some(String::from_utf16_lossy(slice));
+        }
+    }
+    None
+}
+
+pub(crate) fn query_image_path(handle: *mut c_void) -> Option<PathBuf> {
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER},
+        System::Threading::QueryFullProcessImageNameW,
+    };
+    let mut cap = 512usize;
+    while cap <= 32768 {
+        let mut buf = vec![0u16; cap];
+        let mut len = buf.len() as u32;
+        // SAFETY: buf owns len UTF-16 code units.
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+        if ok != 0 {
+            return Some(PathBuf::from(String::from_utf16_lossy(
+                &buf[..len as usize],
+            )));
+        }
+        if unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER {
+            cap *= 2;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+pub(crate) fn query_creation_time(handle: *mut c_void) -> Option<u64> {
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+    let mut create: FILETIME = unsafe { std::mem::zeroed() };
+    let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+    let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+    let mut user: FILETIME = unsafe { std::mem::zeroed() };
+    // SAFETY: all out parameters point to valid FILETIME structs.
+    let ok = unsafe { GetProcessTimes(handle, &mut create, &mut exit, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    Some(((create.dwHighDateTime as u64) << 32) | (create.dwLowDateTime as u64))
+}
+
+pub(crate) fn filetime_to_unix_ms(ft: u64) -> u64 {
+    ft.saturating_sub(116_444_736_000_000_000) / 10_000
+}
+
+pub(crate) fn process_session_id(pid: u32) -> Option<u32> {
+    let mut sid = 0u32;
+    if unsafe { ProcessIdToSessionId(pid, &mut sid) } != 0 {
+        Some(sid)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn query_package_family_name(handle: *mut c_void) -> Option<String> {
+    type FnGetPackageFamilyName = unsafe extern "system" fn(*mut c_void, *mut u32, *mut u16) -> u32;
+    // SAFETY: GetPackageFamilyName lives in kernel32.dll on Windows 8+.
+    unsafe {
+        let module = GetModuleHandleW(windows_sys::w!("kernel32.dll"));
+        if module.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(module, c"GetPackageFamilyName".as_ptr().cast());
+        if proc.is_null() {
+            return None;
+        }
+        let func: FnGetPackageFamilyName = std::mem::transmute(proc);
+        let mut buf = [0u16; 128];
+        let mut len = buf.len() as u32;
+        if func(handle, &mut len, buf.as_mut_ptr()) != 0 || len == 0 {
+            return None;
+        }
+        let trimmed = (len as usize).min(buf.len());
+        let actual = buf[..trimmed]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(trimmed);
+        Some(String::from_utf16_lossy(&buf[..actual]))
+    }
+}
+
+fn has_js_entry(cmd: &str, stem: &str) -> bool {
+    let needle = format!("/{stem}.");
+    let mut start = 0;
+    while let Some(pos) = cmd[start..].find(&needle) {
+        let rest = &cmd[start + pos + needle.len()..];
+        for ext in ["js", "cjs", "mjs"] {
+            if let Some(after) = rest.strip_prefix(ext) {
+                let boundary = after
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+                if boundary {
+                    return true;
+                }
+            }
+        }
+        start += pos + needle.len();
+    }
+    false
+}
+
+fn script_matches(app: &str, raw_cmd: &str) -> bool {
+    let cmd = raw_cmd.replace('\\', "/").to_ascii_lowercase();
+    match app {
+        "codex" => cmd.contains("@openai/codex") || has_js_entry(&cmd, "codex"),
+        "claude_code" | "claude" => {
+            cmd.contains("@anthropic-ai/claude-code") || has_js_entry(&cmd, "claude")
+        }
+        "gemini_cli" => cmd.contains("gemini-cli") || has_js_entry(&cmd, "gemini"),
+        "open" => {
+            cmd.contains("@opencode-ai")
+                || cmd.contains("opencode-ai")
+                || cmd.contains("/opencode/bin/")
+                || has_js_entry(&cmd, "opencode")
+        }
+        _ => false,
+    }
+}
+
+pub struct ProbeGuard(u32);
+impl ProbeGuard {
+    pub fn register(pid: u32) -> Self {
+        let mut g = OWNED_PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_or_insert_with(HashSet::new).insert(pid);
+        Self(pid)
+    }
+}
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        let mut g = OWNED_PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = g.as_mut() {
+            set.remove(&self.0);
+        }
+    }
+}
+fn is_owned_probe(pid: u32) -> bool {
+    OWNED_PROBES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&pid))
+}
 pub const DEFERRED:&str="Smart Safe Switch · Hãy hoàn tất công việc và thoát ứng dụng cùng CLI rồi thử lại. Phiên hiện tại được giữ nguyên.";
 const UNKNOWN: &str = "Không kiểm tra được ứng dụng đang chạy. Đã giữ nguyên phiên, hãy thử lại.";
 
@@ -48,13 +362,276 @@ pub fn agy_idle() -> bool {
     scan("agy").is_ok()
 }
 
-// Return whether a script host needs a separate check, including headless CLIs.
-fn scan(app: &str) -> R<bool> {
-    let mut scripts = false;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProcId {
+    pub pid: u32,
+    pub started: u64,
+    pub exe: PathBuf,
+}
+
+fn has_cmd_flag(cmd: &str, flag: &str) -> bool {
+    let target = flag.to_ascii_lowercase();
+    cmd.split_whitespace().any(|tok| {
+        let cleaned = tok.trim_matches('"').to_ascii_lowercase();
+        cleaned == target
+    })
+}
+
+fn cmd_option<'a>(cmd: &'a str, opt: &str) -> Option<&'a str> {
+    let target = opt.to_ascii_lowercase();
+    let mut parts = cmd.split_whitespace();
+    while let Some(raw) = parts.next() {
+        let tok = raw.trim_matches('"');
+        let lower = tok.to_ascii_lowercase();
+        if lower == target {
+            return parts.next().map(|v| v.trim_matches('"'));
+        }
+        if let Some(rest) = lower.strip_prefix(&target) {
+            if rest.starts_with('=') {
+                return Some(tok[target.len() + 1..].trim_matches('"'));
+            }
+        }
+    }
+    None
+}
+
+fn is_antigravity_root(name: &str, cmd: &str) -> bool {
+    (name.eq_ignore_ascii_case("Antigravity.exe")
+        || name.eq_ignore_ascii_case("Antigravity IDE.exe"))
+        && cmd_option(cmd, "--type").is_none()
+        && !cmd.to_ascii_lowercase().contains("--type=")
+}
+
+fn is_agy_service_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "agy.exe" || lower.starts_with("language_server")
+}
+
+fn is_supervised_agy_service(name: &str, cmd: &str) -> bool {
+    if !cmd_option(cmd, "--app_data_dir").is_some_and(|v| v.eq_ignore_ascii_case("antigravity")) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("language_server") {
+        has_cmd_flag(cmd, "--standalone")
+            && cmd_option(cmd, "--subclient_type").is_some_and(|v| v.eq_ignore_ascii_case("hub"))
+            && !has_cmd_flag(cmd, "--persistent_mode")
+            && !has_cmd_flag(cmd, "--headless")
+    } else if lower == "agy.exe" {
+        has_cmd_flag(cmd, "--hub")
+            && cmd_option(cmd, "--hub-port").is_some_and(|p| p.parse::<u16>().is_ok())
+    } else {
+        false
+    }
+}
+
+fn is_shell_or_terminal(name: &str) -> bool {
+    [
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "bash.exe",
+        "wt.exe",
+        "windowsterminal.exe",
+        "conhost.exe",
+    ]
+    .iter()
+    .any(|s| name.eq_ignore_ascii_case(s))
+}
+
+// A quiet service can be waiting for the network. Only allow a CLI change
+// when no worker exists. Never stop Desktop's managed workers.
+pub struct AgyHotReload {
+    roots: Vec<ProcId>,
+    services: Vec<ProcId>,
+}
+impl AgyHotReload {
+    pub fn safe_cli_change(&self) -> bool {
+        !self.roots.is_empty() && self.services.is_empty()
+    }
+}
+
+fn snapshot_agy_processes() -> R<Option<(Vec<ProcId>, Vec<ProcId>)>> {
+    use std::collections::HashMap;
     use windows_sys::Win32::{
         Foundation::{GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
-        System::Diagnostics::ToolHelp::*,
+        System::{
+            Diagnostics::ToolHelp::*,
+            Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        },
     };
+    let my_sid = process_session_id(std::process::id());
+    let mut tree: HashMap<u32, (u32, String)> = HashMap::new();
+    let mut has_wsl_vm = false;
+    // SAFETY: snapshot is owned until enumeration completes.
+    unsafe {
+        let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(UNKNOWN.into());
+        }
+        let _snapshot = OwnedHandle::from_raw_handle(raw);
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(raw, &mut entry) == 0 {
+            return Err(UNKNOWN.into());
+        }
+        loop {
+            let pid = entry.th32ProcessID;
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|v| *v == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            let lower = name.to_ascii_lowercase();
+            if lower == "vmmem" || lower == "vmmemwsl" {
+                has_wsl_vm = true;
+            }
+            tree.insert(pid, (entry.th32ParentProcessID, name));
+            if Process32NextW(raw, &mut entry) == 0 {
+                if GetLastError() != ERROR_NO_MORE_FILES {
+                    return Err(UNKNOWN.into());
+                }
+                break;
+            }
+        }
+    }
+
+    let open_info = |pid: u32| -> Option<(String, ProcId)> {
+        if my_sid.is_some_and(|sid| process_session_id(pid) != Some(sid)) {
+            return None;
+        }
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        // SAFETY: h is a non-null owned process handle returned by OpenProcess.
+        let owned = unsafe { OwnedHandle::from_raw_handle(h) };
+        let cmd = query_command_line(owned.as_raw_handle())?;
+        let exe = query_image_path(owned.as_raw_handle())?;
+        let started = query_creation_time(owned.as_raw_handle())?;
+        Some((cmd, ProcId { pid, started, exe }))
+    };
+
+    let mut roots = Vec::new();
+    let mut agy_candidates = Vec::new();
+    for (&pid, (_, name)) in &tree {
+        if is_owned_probe(pid) {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("Antigravity.exe")
+            || name.eq_ignore_ascii_case("Antigravity IDE.exe")
+        {
+            let (cmd, info) = open_info(pid).ok_or(DEFERRED)?;
+            if is_antigravity_root(name, &cmd) {
+                roots.push(info);
+            }
+        } else if is_agy_service_name(name) {
+            agy_candidates.push((pid, name.clone()));
+        }
+    }
+
+    if roots.is_empty() && agy_candidates.is_empty() {
+        return Ok(None);
+    }
+    if roots.is_empty() && !agy_candidates.is_empty() {
+        return Err(DEFERRED.into());
+    }
+
+    let mut services = Vec::new();
+    for (pid, name) in agy_candidates {
+        let Some((cmd, svc_info)) = open_info(pid) else {
+            return Err(DEFERRED.into());
+        };
+        if !is_supervised_agy_service(&name, &cmd) {
+            return Err(DEFERRED.into());
+        }
+        // Verify ancestry climbs strictly through same-exe or Electron --type= helpers to a root.
+        let mut cur_pid = pid;
+        let mut cur_started = svc_info.started;
+        let mut matched_root: Option<&ProcId> = None;
+        for _ in 0..12 {
+            let Some(&(parent_pid, ref parent_name)) = tree.get(&cur_pid) else {
+                break;
+            };
+            if is_shell_or_terminal(parent_name) {
+                break;
+            }
+            if let Some(root) = roots.iter().find(|r| r.pid == parent_pid) {
+                if root.started <= cur_started {
+                    matched_root = Some(root);
+                }
+                break;
+            }
+            let Some((parent_cmd, parent_info)) = open_info(parent_pid) else {
+                break;
+            };
+            if parent_info.started > cur_started {
+                break;
+            }
+            let helper_ok = parent_cmd.to_ascii_lowercase().contains("--type=")
+                && (roots.iter().any(|r| r.exe == parent_info.exe)
+                    || parent_name
+                        .to_ascii_lowercase()
+                        .starts_with("antigravity ide helper"));
+            if !helper_ok {
+                break;
+            }
+            cur_pid = parent_pid;
+            cur_started = parent_info.started;
+        }
+        if matched_root.is_none() {
+            return Err(DEFERRED.into());
+        }
+        services.push(svc_info);
+    }
+
+    if has_wsl_vm {
+        use std::os::windows::process::CommandExt;
+        let mut wsl = std::process::Command::new("wsl.exe");
+        wsl.args(["-l", "-q", "--running"])
+            .creation_flags(0x08000000);
+        if let Ok(out) = wsl.output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).replace('\0', "");
+                let running_distros: Vec<&str> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("docker-desktop-data"))
+                    .collect();
+                if !running_distros.is_empty() {
+                    let script = "for p in /proc/[0-9]*; do c=$(cat \"$p/comm\" 2>/dev/null) || continue; [ \"$c\" = \"agy\" ] && exit 0; done; exit 1";
+                    for distro in running_distros {
+                        let check = std::process::Command::new("wsl.exe")
+                            .args(["-d", distro, "-e", "sh", "-c", script])
+                            .creation_flags(0x08000000)
+                            .status();
+                        if check.is_ok_and(|s| s.success()) {
+                            return Err(DEFERRED.into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some((roots, services)))
+}
+
+pub fn inspect_agy_hot_reload() -> R<Option<AgyHotReload>> {
+    Ok(snapshot_agy_processes()?.map(|(roots, services)| AgyHotReload { roots, services }))
+}
+
+// Check both native executables and script-hosted CLIs using pure Win32 inspection.
+fn scan(app: &str) -> R<()> {
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::*,
+            Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        },
+    };
+    let my_sid = process_session_id(std::process::id());
     // SAFETY: the snapshot is owned until enumeration completes and dwSize describes the buffer.
     unsafe {
         let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -68,21 +645,37 @@ fn scan(app: &str) -> R<bool> {
             return Err(UNKNOWN.into());
         }
         loop {
+            let pid = entry.th32ProcessID;
             let len = entry
                 .szExeFile
                 .iter()
                 .position(|v| *v == 0)
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if native(app, &name) {
-                return Err(DEFERRED.into());
+            if !is_owned_probe(pid) {
+                if native(app, &name) {
+                    return Err(DEFERRED.into());
+                }
+                if app != "agy"
+                    && ["node.exe", "bun.exe", "node64.exe", "deno.exe"]
+                        .iter()
+                        .any(|n| name.eq_ignore_ascii_case(n))
+                    && my_sid.is_none_or(|sid| process_session_id(pid) == Some(sid))
+                {
+                    let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if !proc.is_null() {
+                        let owned = OwnedHandle::from_raw_handle(proc);
+                        if let Some(cmd) = query_command_line(owned.as_raw_handle()) {
+                            if script_matches(app, &cmd) {
+                                return Err(DEFERRED.into());
+                            }
+                        }
+                    }
+                }
             }
-            scripts |= ["node.exe", "bun.exe", "node64.exe", "deno.exe"]
-                .iter()
-                .any(|n| name.eq_ignore_ascii_case(n));
             if Process32NextW(raw, &mut entry) == 0 {
                 return if GetLastError() == ERROR_NO_MORE_FILES {
-                    Ok(scripts)
+                    Ok(())
                 } else {
                     Err(UNKNOWN.into())
                 };
@@ -91,48 +684,207 @@ fn scan(app: &str) -> R<bool> {
     }
 }
 
-// Keep command lines in the child. Only provider identifiers cross the pipe.
-const HOSTS: &str = r#"
-$ErrorActionPreference='Stop'
-Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='bun.exe' OR Name='node64.exe' OR Name='deno.exe'" | ForEach-Object {
- $cmd=$_.CommandLine -replace '\\','/'
- if (!$cmd) {exit 2}
- if ($cmd -match '(@openai/codex|/codex\.[cm]?js\b)') {'codex'}
- if ($cmd -match '(@anthropic-ai/claude-code|/claude\.[cm]?js\b)') {'claude_code'}
- if ($cmd -match '(gemini-cli|/gemini\.[cm]?js\b)') {'gemini_cli'}
- if ($cmd -match '(opencode-ai|/opencode(\.[cm]?js)?\b)') {'open'}
+pub(crate) fn current_process_start_ms() -> u64 {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that must not be closed.
+    unsafe {
+        query_creation_time(GetCurrentProcess())
+            .map(filetime_to_unix_ms)
+            .unwrap_or(0)
+    }
 }
-"#;
 
-async fn check(app: &str) -> R<()> {
-    if scan(app)? && app != "agy" {
-        let exe = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .ok_or(UNKNOWN)?
-            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        let output = tokio::time::timeout(
-            Duration::from_secs(6),
-            tokio::process::Command::new(exe)
-                .args(["-NoProfile", "-NonInteractive", "-Command", HOSTS])
-                .creation_flags(0x08000000)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .map_err(|_| UNKNOWN)?
-        .map_err(|_| UNKNOWN)?;
-        if !output.status.success() {
+pub(crate) fn is_pid_alive_with_start(pid: u32, expected_start_ms: u64) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: handle is owned and closed via OwnedHandle.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let owned = OwnedHandle::from_raw_handle(h);
+        let mut exit_code: u32 = 0;
+        if GetExitCodeProcess(owned.as_raw_handle(), &mut exit_code) == 0 || exit_code != 259 {
+            return false;
+        }
+        if expected_start_ms > 0 {
+            if let Some(actual_ft) = query_creation_time(owned.as_raw_handle()) {
+                let actual_ms = filetime_to_unix_ms(actual_ft);
+                return actual_ms.abs_diff(expected_start_ms) <= 2_000;
+            }
+        }
+        true
+    }
+}
+
+/// Only a direct, verified helper command is eligible. An argument, prompt or path
+/// containing a matching word is never a command.
+pub(crate) fn codex_subcommand(cmd: &str) -> Option<&str> {
+    let cmd = cmd.trim_start();
+    let args = if let Some(quoted) = cmd.strip_prefix('"') {
+        let (_, rest) = quoted.split_once('"')?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest
+    } else {
+        cmd.split_once(char::is_whitespace)?.1
+    };
+    let word = args.split_whitespace().next()?;
+    Some(
+        word.strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(word),
+    )
+}
+
+#[test]
+fn codex_commands_do_not_match_prompt_text() {
+    assert_eq!(
+        codex_subcommand(r#""C:\Program Files\Codex.exe" app-server --flag"#),
+        Some("app-server")
+    );
+    assert_eq!(codex_subcommand("codex.exe exec app-server"), Some("exec"));
+    assert_eq!(codex_subcommand(r#""C:\app-server\codex.exe" "#), None);
+    assert_ne!(
+        codex_subcommand("codex.exe app-server-other"),
+        Some("app-server")
+    );
+}
+
+/// Check for any Codex desktop or CLI process outside the allowed target Desktop process tree.
+#[cfg(not(test))]
+pub(crate) fn check_codex_excluding(
+    allowed_roots: &[u32],
+    allowed_pids: &[u32],
+    server_exe: &Path,
+) -> R<()> {
+    use std::collections::{HashMap, HashSet};
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::*,
+            Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        },
+    };
+    let my_sid = process_session_id(std::process::id());
+    let mut rows: Vec<(u32, u32, String)> = Vec::new();
+    // SAFETY: snapshot is owned until enumeration completes.
+    unsafe {
+        let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if raw == INVALID_HANDLE_VALUE {
             return Err(UNKNOWN.into());
         }
-        if String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .any(|v| v.trim() == app || (app == "claude" && v.trim() == "claude_code"))
-        {
-            return Err(DEFERRED.into());
+        let _snapshot = OwnedHandle::from_raw_handle(raw);
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(raw, &mut entry) == 0 {
+            return Err(UNKNOWN.into());
+        }
+        loop {
+            let pid = entry.th32ProcessID;
+            let ppid = entry.th32ParentProcessID;
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|v| *v == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            rows.push((pid, ppid, name));
+            if Process32NextW(raw, &mut entry) == 0 {
+                if GetLastError() != ERROR_NO_MORE_FILES {
+                    return Err(UNKNOWN.into());
+                }
+                break;
+            }
         }
     }
-    scan(app)?;
+    let is_shell_exe = |name: &str| {
+        [
+            "cmd.exe",
+            "powershell.exe",
+            "pwsh.exe",
+            "bash.exe",
+            "sh.exe",
+            "wsl.exe",
+            "wt.exe",
+            "conhost.exe",
+            "mintty.exe",
+            "alacritty.exe",
+            "wezterm-gui.exe",
+        ]
+        .iter()
+        .any(|s| name.eq_ignore_ascii_case(s))
+    };
+    let roots_set: HashSet<u32> = allowed_roots.iter().copied().collect();
+    let allowed: HashSet<u32> = allowed_roots
+        .iter()
+        .chain(allowed_pids.iter())
+        .copied()
+        .collect();
+    let name_by_pid: HashMap<u32, &str> = rows
+        .iter()
+        .map(|(pid, _, name)| (*pid, name.as_str()))
+        .collect();
+    let parent_by_pid: HashMap<u32, u32> =
+        rows.iter().map(|(pid, ppid, _)| (*pid, *ppid)).collect();
+    for (pid, _ppid, name) in &rows {
+        let pid = *pid;
+        if is_owned_probe(pid) || allowed.contains(&pid) {
+            continue;
+        }
+        if native("codex", name) {
+            // Never blindly trust child process trees: allow only direct non-shell app-server/mcp-server
+            // helpers spawned directly by a verified Desktop root PID (BUG-01).
+            let direct_desktop_helper = parent_by_pid.get(&pid).is_some_and(|p| {
+                roots_set.contains(p) && !name_by_pid.get(p).is_some_and(|n| is_shell_exe(n))
+            }) && unsafe {
+                let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if proc.is_null() {
+                    false
+                } else {
+                    let owned = OwnedHandle::from_raw_handle(proc);
+                    query_image_path(owned.as_raw_handle()).as_deref() == Some(server_exe)
+                        && process_session_id(pid).is_some_and(|sid| Some(sid) == my_sid)
+                        && query_command_line(owned.as_raw_handle()).is_some_and(|cmd| {
+                            matches!(codex_subcommand(&cmd), Some("app-server" | "mcp-server"))
+                        })
+                }
+            };
+            if direct_desktop_helper {
+                continue;
+            }
+            return Err(DEFERRED.into());
+        }
+        if ["node.exe", "bun.exe", "node64.exe", "deno.exe"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+            && my_sid.is_none_or(|sid| process_session_id(pid) == Some(sid))
+        {
+            // SAFETY: handle is owned and closed via OwnedHandle.
+            unsafe {
+                let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if !proc.is_null() {
+                    let owned = OwnedHandle::from_raw_handle(proc);
+                    if let Some(cmd) = query_command_line(owned.as_raw_handle()) {
+                        if script_matches("codex", &cmd) {
+                            return Err(DEFERRED.into());
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+pub(crate) async fn check(app: &str) -> R<()> {
+    scan(app)
 }
 
 const BUSY: &str = "Đang xử lý tài khoản. Hãy đợi thao tác trước hoàn tất.";
@@ -153,17 +905,9 @@ pub fn notify_busy() {
     }
 }
 
-pub async fn change<T>(
-    _window: tauri::Window,
-    app: &str,
-    action: impl std::future::Future<Output = R<T>>,
-) -> R<T> {
-    let _lock = updates::APP_CHANGE.try_lock().map_err(|_| BUSY)?;
-
-    check(app).await?;
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    check(app).await?;
-    action.await
+// Serialize writes and updates even when the user switches with the app open.
+pub fn lock_change() -> R<tokio::sync::MutexGuard<'static, ()>> {
+    updates::APP_CHANGE.try_lock().map_err(|_| BUSY.into())
 }
 
 #[test]
@@ -183,4 +927,138 @@ fn blocks_only_related_processes() {
     }
     assert!(!native("open", "codex.exe"));
     assert!(native("unknown", "anything.exe"));
+}
+
+#[test]
+fn script_host_matching_and_win32_queries() {
+    assert!(script_matches(
+        "codex",
+        r"node C:\npm\@openai\codex\bin\codex.js"
+    ));
+    assert!(script_matches("codex", "bun /tmp/codex.mjs --version"));
+    assert!(!script_matches("codex", "node /tmp/codex.json"));
+    assert!(script_matches(
+        "claude_code",
+        r"node C:\x\@anthropic-ai\claude-code\cli.js"
+    ));
+    assert!(script_matches("claude", "node /app/claude.cjs"));
+    assert!(script_matches(
+        "gemini_cli",
+        "node /app/gemini-cli/index.js"
+    ));
+    assert!(script_matches("open", "node /app/@opencode-ai/bin/run.js"));
+    assert!(script_matches("open", "node /app/opencode/bin/cli"));
+    assert!(!script_matches("open", "node /app/other.js"));
+
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let me = unsafe { GetCurrentProcess() };
+    let cmd = query_command_line(me).expect("current cmdline");
+    assert!(!cmd.is_empty());
+    let img = query_image_path(me).expect("current image path");
+    assert!(img.is_absolute() && img.is_file());
+    assert!(query_creation_time(me).unwrap_or(0) > 0);
+    assert_eq!(filetime_to_unix_ms(116_444_736_000_000_000), 0);
+    let _ = query_package_family_name(me);
+    assert!(process_session_id(std::process::id()).is_some());
+
+    // Verify KillJob can attach to a valid child or current handle safely without closing self.
+    let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id()) };
+    assert!(!proc.is_null());
+    unsafe {
+        windows_sys::Win32::Foundation::CloseHandle(proc);
+    }
+}
+
+#[tokio::test]
+async fn login_cancellation_signal_wakes_waiter_and_clears_active() {
+    let scope = begin_login();
+    let gen = scope.gen();
+    assert!(login_in_progress());
+    let waiter = tokio::spawn(async move {
+        wait_login_cancelled(gen).await;
+    });
+    tokio::task::yield_now().await;
+    cancel_login_signal();
+    tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("cancel woke waiter")
+        .unwrap();
+    drop(scope);
+    assert!(!login_in_progress());
+}
+
+#[test]
+fn kill_job_attaches_and_terminates_child() {
+    let mut child = std::process::Command::new(
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap()
+            .join(r"System32\cmd.exe"),
+    )
+    .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+    .spawn()
+    .expect("spawn child");
+    let pid = child.id();
+    let job = KillJob::attach_pid(pid).expect("attach KillJob");
+    assert!(child.try_wait().unwrap().is_none());
+    drop(job);
+    let mut exited = false;
+    for _ in 0..40 {
+        if child.try_wait().unwrap().is_some() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(exited, "KillJob should terminate child when dropped");
+}
+
+#[test]
+fn agy_switch_requires_absent_workers() {
+    assert!(is_antigravity_root(
+        "Antigravity.exe",
+        r#""C:\Antigravity.exe""#
+    ));
+    assert!(!is_antigravity_root(
+        "Antigravity.exe",
+        r#""C:\Antigravity.exe" --type=renderer"#
+    ));
+    assert!(is_supervised_agy_service(
+        "language_server_windows_x64.exe",
+        r"language_server_windows_x64.exe --standalone --subclient_type hub --app_data_dir antigravity"
+    ));
+    assert!(!is_supervised_agy_service(
+        "language_server_windows_x64.exe",
+        r"language_server_windows_x64.exe --standalone --subclient_type=hub --app_data_dir antigravity --headless"
+    ));
+    assert!(is_supervised_agy_service(
+        "agy.exe",
+        r"agy.exe --hub --hub-port=54321 --app_data_dir=antigravity"
+    ));
+    assert!(!is_supervised_agy_service("agy.exe", "agy.exe login"));
+    assert!(!is_supervised_agy_service(
+        "agy.exe",
+        "agy.exe --hub --hub-port=54321 --app_data_dir=antigravity-cli"
+    ));
+    let mut app = AgyHotReload {
+        roots: vec![ProcId {
+            pid: 1,
+            started: 1,
+            exe: "Antigravity.exe".into(),
+        }],
+        services: Vec::new(),
+    };
+    assert!(app.safe_cli_change());
+    app.services.push(ProcId {
+        pid: 2,
+        started: 2,
+        exe: "agy.exe".into(),
+    });
+    assert!(!app.safe_cli_change());
 }

@@ -1,11 +1,19 @@
 param([string]$Build='release',[switch]$Lifecycle,[switch]$DesktopLogin,[switch]$Tools,[switch]$RefreshTest,[switch]$Repair,[switch]$Dashboard,[switch]$WebOnly,[switch]$CodexWeb)
 if($CodexWeb){$WebOnly=$true}
-if($Lifecycle -and $DesktopLogin){throw "Run each scenario separately"}
+$scenarioCount=(@($Lifecycle,$DesktopLogin,$Tools,$RefreshTest,$Repair,$Dashboard,$WebOnly) | Where-Object {$_}).Count
+if($scenarioCount -gt 1){throw "Run each scenario separately"}
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
-$base=Join-Path $env:TEMP ('opencode\orbit-accounts-'+[guid]::NewGuid())
+$testRoot=[IO.Path]::GetFullPath($env:TEMP).TrimEnd('\')
+$base=[IO.Path]::GetFullPath((Join-Path $testRoot ('orbit-accounts-'+[guid]::NewGuid())))
+if((Split-Path -Parent $base) -ne $testRoot -or (Test-Path -LiteralPath $base)){throw 'Invalid test directory'}
+$process=$null
+$dummy=$null
+$switchClients=@()
+try {
 [void][IO.Directory]::CreateDirectory((Join-Path $base 'agy\bin'))
 [void][IO.Directory]::CreateDirectory((Join-Path $base 'Google\Chrome\User Data\Default'))
+[void][IO.Directory]::CreateDirectory((Join-Path $base 'Temp'))
 $fake=@'
 using System;
 public class Demo {
@@ -83,8 +91,12 @@ $info=New-Object Diagnostics.ProcessStartInfo
 $info.FileName=Join-Path $PSScriptRoot "src-tauri\target\$Build\orbit.exe"
 $info.UseShellExecute=$false
 $info.EnvironmentVariables['USERPROFILE']=$base
+$info.EnvironmentVariables['HOME']=$base
 $info.EnvironmentVariables['LOCALAPPDATA']=$base
 $info.EnvironmentVariables['APPDATA']=Join-Path $base 'Roaming'
+$info.EnvironmentVariables['TEMP']=Join-Path $base 'Temp'
+$info.EnvironmentVariables['TMP']=Join-Path $base 'Temp'
+$info.EnvironmentVariables['CODEX_HOME']=Join-Path $base '.codex'
 $desktopDir=Join-Path $base 'Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude'
 [void][IO.Directory]::CreateDirectory($desktopDir)
 $history=Join-Path $desktopDir 'plan-usage-history.json'
@@ -127,11 +139,21 @@ if($Dashboard){
  $authHash=(Get-FileHash $authPath).Hash
 }
 if($Lifecycle){
- if(Get-Process -Name gemini,'gemini-cli' -ErrorAction SilentlyContinue){throw 'Close Gemini CLI before running the isolated lifecycle test.'}
  $sample=$book|ConvertFrom-Json
+  $sample.apps | Add-Member -MemberType NoteProperty -Name codex -Value @(@{
+    id='backup';label='backup';files=@{'auth.json'='{"email":"backup@example.com","tokens":{"access_token":"second-fixture","account_id":"backup"}}'}
+  })
  $sample.apps | Add-Member -MemberType NoteProperty -Name gemini_cli -Value @(@{
    id='saved';label='saved';files=@{'oauth_creds.json'='{"access_token":"fixture-switch","expiry_date":1000}';'google_accounts.json'='{"active":"saved@example.com"}'}
  })
+  Set-Content -LiteralPath (Join-Path $base '.claude\.credentials.json') -Encoding ASCII -Value '{"id":"original"}'
+  $sample.apps | Add-Member -MemberType NoteProperty -Name claude_code -Value @(@{
+    id='alternate';label='alternate';files=@{'credentials.json'='{"id":"alternate-claude"}'}
+    claude_oauth_account=@{emailAddress='alternate@example.com';organizationUuid='alternate'}
+  })
+  $sample.apps | Add-Member -MemberType NoteProperty -Name open -Value @(@{
+    id='other';label='other';files=@{'auth.json'='{"unknown":{"type":"api","key":"alternate-open"}}'}
+  })
  $book=$sample|ConvertTo-Json -Depth 10 -Compress
 }
 $blob=[Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($book),$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)
@@ -149,21 +171,23 @@ $info.RedirectStandardInput=$false
 $info.RedirectStandardOutput=$false
 if($Lifecycle){
  $dummy=Join-Path $base 'gemini.exe'
- $refuse=Join-Path $base 'refuse-close'
- Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -OutputAssembly $dummy -OutputType WindowsApplication -TypeDefinition @"
-using System.Windows.Forms;
+ Add-Type -OutputAssembly $dummy -OutputType WindowsApplication -TypeDefinition @"
+using System;
+using System.IO;
+using System.Threading;
 public class SampleDesktop {
  public static void Main(){
-   Form f=new Form();
-   f.Text="Orbit isolated switch test";
-   f.Shown += delegate { f.Show(); f.WindowState=FormWindowState.Normal; };
-   f.FormClosing += (sender,e) => {
-     e.Cancel=System.IO.File.Exists(System.IO.Path.Combine(Application.StartupPath,"refuse-close"));
-   };
-   Application.Run(f);
+    var stop=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"stop-clients");
+    for(int i=0;i<1200 && !File.Exists(stop);i++) Thread.Sleep(100);
  }
 }
 "@
+ $clientPaths=@($dummy)
+ foreach($name in 'codex.exe','claude.exe','opencode.exe'){
+  $clientPath=Join-Path $base $name
+  Copy-Item -LiteralPath $dummy -Destination $clientPath
+  $clientPaths+=$clientPath
+ }
  $target=Join-Path $base 'Orbit.exe'
  $previous=$target+'.v0.6.5.previous'
  Copy-Item -LiteralPath $info.FileName -Destination $target
@@ -186,18 +210,20 @@ function Names {
 function Find($pattern,$seconds=25,$buttonIndex=0){
  $timer=[Diagnostics.Stopwatch]::StartNew()
  while($timer.Elapsed.TotalSeconds -lt $seconds){
-  foreach($w in (Windows)){
-   $controls=$w.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
-   $index=0
-   foreach($c in $controls){
-    if(!$c.Current.IsEnabled -or $c.Current.Name -notmatch $pattern){continue}
-    if(!$buttonIndex){return $c}
-    if($c.Current.ControlType -eq [Windows.Automation.ControlType]::Button){
-     $index++
-     if($index -eq $buttonIndex){return $c}
+  try {
+   foreach($w in (Windows)){
+    $controls=$w.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+    $index=0
+    foreach($c in $controls){
+     if(!$c.Current.IsEnabled -or $c.Current.Name -notmatch $pattern){continue}
+     if(!$buttonIndex){return $c}
+     if($c.Current.ControlType -eq [Windows.Automation.ControlType]::Button){
+      $index++
+      if($index -eq $buttonIndex){return $c}
+     }
     }
    }
-  }
+  } catch [Windows.Automation.ElementNotAvailableException] {}
   Start-Sleep -Milliseconds 200
  }
  throw "Missing $pattern"
@@ -205,10 +231,12 @@ function Find($pattern,$seconds=25,$buttonIndex=0){
 function NoControl($pattern, $seconds=0.8){
  $watch=[Diagnostics.Stopwatch]::StartNew()
  while($watch.Elapsed.TotalSeconds -lt $seconds){
-  foreach($w in (Windows)){
-   $controls=$w.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
-   foreach($c in $controls){if($c.Current.IsEnabled -and $c.Current.Name -match $pattern){throw "Unexpected $pattern in current tab"}}
-  }
+  try {
+   foreach($w in (Windows)){
+    $controls=$w.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+    foreach($c in $controls){if($c.Current.IsEnabled -and $c.Current.Name -match $pattern){throw "Unexpected $pattern in current tab"}}
+   }
+  } catch [Windows.Automation.ElementNotAvailableException] {}
   Start-Sleep -Milliseconds 100
  }
 }
@@ -240,7 +268,6 @@ function Close-TestBrowser {
   if($instance -and !$instance.HasExited){throw 'Test browser is still using the temporary profile'}
  }
 }
-try {
  $names=@()
  $timer=[Diagnostics.Stopwatch]::StartNew()
  while($timer.Elapsed.TotalSeconds -lt 25){
@@ -287,7 +314,7 @@ try {
  }
  (Find '^demo@example\.com$').Current.Name
  (Find '^82%$').Current.Name
- (Find 'Auto-switch at').Current.Name
+ (Find 'Auto-switch (accounts|at)').Current.Name
  (Find 'Ultra').Current.Name
  if($WebOnly){
   $entry = if($CodexWeb){@('Codex','https://chatgpt.com/auth/login')}else{@('Antigravity','https://accounts.google.com/AccountChooser')}
@@ -385,7 +412,7 @@ try {
   Click '^Restore$' 1
   (Find '^second@example.com$' 8).Current.Name
   ExpandSection '^Account history'
-  (Find 'Restored' 8).Current.Name
+  (Find 'Restore(d)?' 8).Current.Name
   $bytes=[IO.File]::ReadAllBytes((Join-Path $base 'OrbitDirect\google.dat'))
   $saved=[Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($bytes,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)) | ConvertFrom-Json
   if($saved.history[0].email -ne 'second@example.com' -or $saved.history[0].event -ne 'restore' -or $saved.history[1].event -ne 'remove'){throw 'Invalid account history'}
@@ -419,29 +446,29 @@ try {
  if($Lifecycle){
   if((Test-Path -LiteralPath $previous) -or !$old.HasExited){throw 'Update handoff failed'}
   'Update handoff and cleanup OK'
-  $desktop=Start-Process -FilePath $dummy -PassThru -WindowStyle Hidden
-  [void]$desktop.WaitForInputIdle(5000)
-  Click '^Gemini CLI$'
-  (Find '^saved$' 8).Current.Name
-  $auth=Join-Path $base '.gemini\oauth_creds.json'
-  $before=(Get-FileHash $auth).Hash
-  Click '^Switch$' 1
-  (Find 'Finish your task and exit' 10).Current.Name
-  if($desktop.HasExited -or (Get-FileHash $auth).Hash -ne $before){throw 'Switch interrupted the active task'}
-  $desktop.Refresh()
-  if(!$desktop.CloseMainWindow() -or !$desktop.WaitForExit(6000)){throw 'Fixture did not exit'}
-  Click '^Switch$' 1
-  $timer.Restart()
-  while((Get-Content -Raw $auth) -notmatch 'fixture-switch'){
-   if($timer.Elapsed.TotalSeconds -gt 12){
-    foreach($w in (Windows)){
-     $w.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name } | Where-Object {$_ -match 'failed|cannot|unable|session|switch|retry|error|running|please'}
-    }
-    throw 'Switch failed after task exit'
-   }
-   Start-Sleep -Milliseconds 150
+  foreach($client in $clientPaths){
+   $switchClients+=Start-Process -FilePath $client -PassThru -WindowStyle Hidden
   }
-  'Smart Safe Switch kept the app alive and switched only after exit'
+  foreach($case in @(
+    @{tab='Codex';account='backup';path='.codex\auth.json';marker='second-fixture'},
+    @{tab='Gemini CLI';account='saved';path='.gemini\oauth_creds.json';marker='fixture-switch'},
+    @{tab='Claude Code';account='alternate';path='.claude\.credentials.json';marker='alternate-claude'},
+    @{tab='OpenCode';account='other';path='.local\share\opencode\auth.json';marker='alternate-open'}
+  )){
+   Click ('^'+$case.tab+'$') 1
+   (Find ('^'+$case.account+'$') 10).Current.Name
+   $auth=Join-Path $base $case.path
+   $before=(Get-FileHash -LiteralPath $auth).Hash
+   Click '^Switch$' 1
+   (Find ('Switched to '+$case.account) 10).Current.Name
+   NoControl 'Finish your task and exit|^Smart Auto Resume'
+   if((Get-Content -Raw -LiteralPath $auth) -notmatch $case.marker){throw 'Wrong account after manual switch'}
+   Click '^Switch$' 1
+   (Find 'Switched to (.*@example\.com|OpenCode \()' 10).Current.Name
+   if((Get-FileHash -LiteralPath $auth).Hash -ne $before){throw 'Original session was not restored'}
+   foreach($client in $switchClients){if($client.HasExited){throw 'An active client was closed'}}
+   Write-Host ($case.tab+' manual switch and restore passed with all clients running')
+  }
   return
  }
  # Desktop usage must work before any Claude Code account is captured.
@@ -452,6 +479,16 @@ try {
  (Find '86% left').Current.Name
  (Find '62% left').Current.Name
  NoControl '^77% left$'
+ # A status-line report alone is not a saved CLI login. Supply the isolated
+ # credential only after exercising Desktop's independent local history.
+ Click '^Claude Code$'
+ (Find '^Claude Code CLI$').Current.Name
+ NoControl '^77% left$'
+ Set-Content -LiteralPath (Join-Path $base '.claude\.credentials.json') -Encoding ASCII -Value '{"claudeAiOauth":{"accessToken":"isolated-statusline-fixture","subscriptionType":"pro"}}'
+ Click '^Refresh$' 1
+ (Find '77% left').Current.Name
+ Click '^Claude$'
+ (Find '^Claude Desktop$').Current.Name
  $tabs=@(
   @('Claude Code','^Claude Code CLI$'),
   @('Codex','^Codex Desktop$'),
@@ -502,14 +539,17 @@ try {
  if(!$process.CloseMainWindow() -or !$process.WaitForExit(8000)){throw 'App did not exit when closing main window'}
  'Inline accounts OK'
 } finally {
- if($Lifecycle){
-  if(Test-Path -LiteralPath $refuse){Remove-Item -LiteralPath $refuse}
-  Get-Process -Name gemini -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $dummy} | ForEach-Object {
-   [void]$_.CloseMainWindow()
-   [void]$_.WaitForExit(3000)
-  }
+ if($switchClients.Count){
+  [IO.File]::WriteAllText((Join-Path $base 'stop-clients'),'stop')
+  foreach($client in $switchClients){[void]$client.WaitForExit(3000)}
  }
- if($process -and !$process.HasExited){$process.Kill()}
- if($WebOnly){Close-TestBrowser}
- if(Test-Path $base){Remove-Item -Path $base -Recurse -Force -ErrorAction SilentlyContinue}
+ if($process -and !$process.HasExited){$process.Kill(); [void]$process.WaitForExit(5000)}
+ if($WebOnly){try{Close-TestBrowser}catch{Write-Warning $_.Exception.Message}}
+ if(Test-Path $base){
+  for($i=0;$i -lt 5 -and (Test-Path $base);$i++){
+   Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue
+   if(Test-Path $base){Start-Sleep -Milliseconds 300}
+  }
+  if(Test-Path $base){Write-Warning "Could not remove temporary directory: $base"}
+ }
 }
