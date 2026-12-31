@@ -177,6 +177,18 @@ async fn read_json_limited(response: reqwest::Response, max_bytes: usize) -> R<V
     serde_json::from_slice(&bytes).map_err(|_| "Không đọc được phản hồi JSON".into())
 }
 
+fn config_guard(dir: &Path) -> R<fs::File> {
+    fs::create_dir_all(dir).map_err(|_| "Không tạo được kho Orbit")?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("lock"))
+        .map_err(|_| "Không mở được kho")?;
+    fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| "Orbit đang bận")?;
+    Ok(lock)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute(
     local: &Path,
@@ -189,14 +201,7 @@ fn execute(
     revision: Option<String>,
 ) -> R<Value> {
     let dir = local.join("OrbitDirect");
-    fs::create_dir_all(&dir).map_err(|_| "Không tạo được kho Orbit")?;
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("lock"))
-        .map_err(|_| "Không mở được kho")?;
-    fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| "Orbit đang bận")?;
+    let _lock = config_guard(&dir)?;
     let vault = dir.join("profiles.dat");
     let mut list: Vec<Profile> = load(&vault)?.unwrap_or_default();
     let paths = config::paths(app, home, local, roaming)?;

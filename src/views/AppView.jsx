@@ -159,9 +159,18 @@ export default function AppView({
                       : tr("Model do ứng dụng chọn"))}
               </div>
               <div className="actions">
-                {s?.mode !== "router" && (
+                {appId === "codex" && s?.official === false && (
                   <button
                     className="heroPrimary"
+                    disabled={busy}
+                    onClick={() => onPreview("official")}
+                  >
+                    <Users /> {tr("Chuyển về ChatGPT")}
+                  </button>
+                )}
+                {s?.mode !== "router" && (
+                  <button
+                    className={appId === "codex" && s?.official === false ? "" : "heroPrimary"}
                     disabled={busy}
                     onClick={() => onPreview("router")}
                   >

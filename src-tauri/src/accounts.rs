@@ -1729,9 +1729,17 @@ pub fn app_accounts_at(
         "switch" => {
             let target = switch_target(&book, app, id)?.clone();
             let (previous, oauth) = capture_files(home, app)?;
+            notice = format!(
+                "Đã chuyển sang {} (đã tự động giữ lại phiên tài khoản cũ).",
+                target.label
+            );
             if app == "codex" {
-                let path = home.join(".codex/auth.json");
-                let live = previous.get("auth.json").and_then(Option::as_deref);
+                let live = previous.get("auth.json").ok_or(codex_session::INCOMPLETE)?;
+                let mut chosen = target
+                    .files
+                    .get("auth.json")
+                    .ok_or(codex_session::INCOMPLETE)?;
+                let mut switching_to = Some(target.id.as_str());
                 if let Some(raw) = live {
                     let active = codex_session::parse(raw)?;
                     if codex_card_matches(&target, &active)
@@ -1740,18 +1748,16 @@ pub fn app_accounts_at(
                     {
                         let saved = codex_session::snapshot(&target)?;
                         if !codex_auth_is_newer(&saved, &active) {
-                            preserve_live_opts(home, dir, app, &mut book, None, false)?;
-                            return Ok(sanitize_response(app, home, &book, ""));
+                            chosen = live;
+                            switching_to = None;
+                            notice.clear();
                         }
                     }
                 }
-                preserve_live_opts(home, dir, app, &mut book, Some(&target.id), false)?;
-                if read_opt(&path)?.as_deref() != live {
-                    return Err(CODEX_MISMATCH.into());
-                }
-            } else {
-                preserve_live(home, dir, app, &mut book, Some(&target.id))?;
+                preserve_live_opts(home, dir, app, &mut book, switching_to, false)?;
+                return codex_session::activate(home, dir, &book, live, chosen, &notice, || Ok(()));
             }
+            preserve_live(home, dir, app, &mut book, Some(&target.id))?;
             if let Err(error) =
                 restore_files(home, app, &target.files, &target.claude_oauth_account)
             {
@@ -1769,10 +1775,6 @@ pub fn app_accounts_at(
             {
                 return Err("Phiên đã thay đổi trong lúc chuyển. Hãy làm mới để kiểm tra tài khoản đang dùng.".into());
             }
-            notice = format!(
-                "Đã chuyển sang {} (đã tự động giữ lại phiên tài khoản cũ).",
-                target.label
-            );
         }
         "remove" => {
             let key = slug_id(id);

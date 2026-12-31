@@ -28,6 +28,72 @@ pub(crate) fn snapshot(card: &AppAccount) -> R<Value> {
     )
 }
 
+// Only an explicit account switch should leave API mode. The session lock is
+// already held. Serialize the provider change with previews, apply and undo.
+pub(super) fn activate(
+    home: &Path,
+    dir: &Path,
+    book: &AppAccountBook,
+    previous: &Option<String>,
+    chosen: &Option<String>,
+    notice: &str,
+    persist: impl FnOnce() -> R<()>,
+) -> R<Value> {
+    let _config = config_guard(dir)?;
+    let root = home.join(".codex");
+    let path = root.join("auth.json");
+    let paths = [root.join("config.toml")];
+    let old = store::read(&paths)?;
+    let auth = parse(chosen.as_deref().ok_or(INCOMPLETE)?)?;
+    let reset = !config::codex_official(&old[0])?;
+    let new = if reset {
+        if !codex_auth_valid(&auth)
+            || auth["OPENAI_API_KEY"]
+                .as_str()
+                .is_some_and(|k| !k.trim().is_empty())
+            || classify_codex_identity(&auth) == CodexIdentity::Conflict
+        {
+            return Err(INCOMPLETE.into());
+        }
+        Some(config::project("codex", &old, None)?)
+    } else {
+        None
+    };
+    if read_opt(&path)? != *previous {
+        return Err(CHANGED.into());
+    }
+    if previous != chosen {
+        write_opt(&path, chosen)?;
+    }
+    let result = persist().and_then(|_| {
+        if read_opt(&path)? != *chosen {
+            return Err(CHANGED.into());
+        }
+        // Never put auth.json in the general configuration undo history.
+        if let Some(new) = new {
+            store::commit(&dir.join("codex.undo"), &paths, &old, &new)?;
+        } else if store::read(&paths)? != old {
+            return Err("Cấu hình đã thay đổi. Hãy tải lại trước khi tiếp tục.".into());
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        // A refresh from Desktop belongs to Desktop, even on a failed switch.
+        if previous != chosen && read_opt(&path)? == *chosen {
+            write_opt(&path, previous).map_err(|_| {
+                "Không khôi phục được phiên cũ. Hãy kiểm tra tài khoản đã lưu trước khi tiếp tục."
+            })?;
+        }
+        return Err(error);
+    }
+    let mut response = sanitize_response("codex", home, book, notice);
+    if reset {
+        response["provider_reset"] = json!(true);
+        response["notice"] = json!("Đã chuyển Codex về ChatGPT. Nếu Codex vẫn hiện API, hãy mở lại sau khi hoàn tất công việc.");
+    }
+    Ok(response)
+}
+
 pub(crate) fn expires_soon(auth: &Value) -> bool {
     auth["tokens"]["access_token"]
         .as_str()

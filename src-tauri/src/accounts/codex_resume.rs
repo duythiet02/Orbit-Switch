@@ -14,6 +14,8 @@ const DESKTOP: &str = "resumeDesktop";
 const OTHER: &str = "resumeOther";
 const CHANGED: &str = "resumeChanged";
 const ACCOUNT: &str = "resumeAccount";
+const API_MODE: &str = "resumeProvider";
+const CONFIG_ERROR: &str = "resumeConfig";
 const OPEN: &str = "resumeOpen";
 const CLOSE: &str = "resumeClose";
 const DUPLICATE: &str = "resumeDuplicate";
@@ -24,6 +26,14 @@ const USER_CANCELED: &str = "resumeCanceled";
 const PROVIDER: &str = "openai";
 #[cfg(test)]
 const PROVIDER: &str = "localtest";
+
+fn require_chatgpt(home: &Path) -> R<()> {
+    match read_opt(&home.join("config.toml")).and_then(|file| config::codex_official(&file)) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(API_MODE.into()),
+        Err(_) => Err(CONFIG_ERROR.into()),
+    }
+}
 
 #[derive(Clone, PartialEq)]
 struct Identity {
@@ -1283,15 +1293,20 @@ impl Plan {
                         s.phase = "expired".into();
                         return None;
                     }
-                    Err(err) if self.continuous && matches!(err.as_str(), ACCOUNT | HISTORY) => {
-                        s.wait_reason = Some(
-                            if err == ACCOUNT {
-                                "live_account"
-                            } else {
-                                "history_busy"
-                            }
-                            .into(),
-                        );
+                    Err(err)
+                        if self.continuous
+                            && matches!(
+                                err.as_str(),
+                                ACCOUNT | HISTORY | API_MODE | CONFIG_ERROR
+                            ) =>
+                    {
+                        let reason = match err.as_str() {
+                            ACCOUNT => "live_account",
+                            API_MODE => "api_mode",
+                            CONFIG_ERROR => "config_error",
+                            _ => "history_busy",
+                        };
+                        s.wait_reason = Some(reason.into());
                         s.next_retry_at = Some(unix_secs().saturating_add(4));
                     }
                     Err(err) => {
@@ -1591,7 +1606,7 @@ impl Plan {
                         if self.continuous
                             && matches!(
                                 code.as_str(),
-                                "other_post_close" | DUPLICATE | CHANGED
+                                "other_post_close" | DUPLICATE | CHANGED | API_MODE | CONFIG_ERROR
                             ) =>
                     {
                         if code == DUPLICATE {
@@ -1673,6 +1688,7 @@ impl Plan {
         true
     }
     fn trigger_any(&mut self) -> R<Option<(String, String, Identity, bool)>> {
+        require_chatgpt(&self.home)?;
         let cur = if self.continuous {
             let id = live(&self.home).map_err(|_| ACCOUNT)?;
             if self.from.as_ref() != Some(&id) {
@@ -1772,6 +1788,7 @@ impl Plan {
         from: &Identity,
         expected_stale_turn: Option<&str>,
     ) -> R<Option<String>> {
+        require_chatgpt(&self.home)?;
         if !history::valid(thread_id) || !platform::held(&self.home, thread_id)? {
             return Err(CHANGED.into());
         }
@@ -2017,6 +2034,7 @@ impl Plan {
             .flatten()
             .or(pre_close_auth);
         let swap = (|| -> R<()> {
+            require_chatgpt(&self.home)?;
             if platform::held(&self.home, thread_id)? || live(&self.home)? != *from {
                 return Err(CHANGED.into());
             }
@@ -2408,6 +2426,24 @@ fn available(limits: &Value) -> bool {
 mod tests {
     use super::*;
     use base64::Engine;
+    #[test]
+    fn resume_waits_for_chatgpt_and_fails_closed_on_invalid_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let cfg = home.join("config.toml");
+        require_chatgpt(home).unwrap();
+        for provider in ["orbit_direct", "OpenAI", "gateway"] {
+            fs::write(&cfg, format!("model_provider = '{provider}'")).unwrap();
+            assert_eq!(require_chatgpt(home).unwrap_err(), API_MODE);
+        }
+        for invalid in ["model_provider = 1", "model_provider = ["] {
+            fs::write(&cfg, invalid).unwrap();
+            assert_eq!(require_chatgpt(home).unwrap_err(), CONFIG_ERROR);
+        }
+        fs::write(cfg, "model_provider = 'openai'").unwrap();
+        require_chatgpt(home).unwrap();
+    }
+
     #[test]
     fn target_accepts_custom_non_email_label() {
         let tmp = tempfile::tempdir().unwrap();

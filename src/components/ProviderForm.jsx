@@ -303,7 +303,7 @@ export default function ProviderForm({
       </label>
       <label>
         {tr("Giao thức")}
-        <select value={p.protocol} onChange={change("protocol")}>
+        <select disabled={busy} value={p.protocol} onChange={change("protocol")}>
           {Object.entries(PROTOCOLS).map(([k, label]) => (
             <option key={k} value={k}>
               {label}
@@ -319,6 +319,7 @@ export default function ProviderForm({
         <input
           required
           type="url"
+          disabled={busy}
           autoComplete="off"
           spellCheck="false"
           value={p.url}
@@ -335,6 +336,7 @@ export default function ProviderForm({
         <input
           required={!edit && !loopback}
           type="password"
+          disabled={busy}
           autoComplete="off"
           spellCheck="false"
           value={p.key}
@@ -374,6 +376,11 @@ export default function ProviderForm({
           <option key={m} value={m} />
         ))}
       </datalist>
+      {app === "codex" && models.length > 0 && p.model.trim() && !models.includes(p.model.trim()) && (
+        <div className="notice" role="status">
+          <span>{tr("Model này không có trong danh sách API vừa trả về. Hãy kiểm tra Model ID trước khi lưu.")}</span>
+        </div>
+      )}
       {models.length > 0 && (
         <select
           aria-label={tr("Chọn model")}

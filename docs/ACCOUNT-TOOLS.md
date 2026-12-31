@@ -1,4 +1,4 @@
-# Orbit Switch 0.6.15
+# Orbit Switch 0.6.16
 
 ## Dashboard
 
@@ -6,9 +6,19 @@ Open **Dashboard** to review all six platforms. The refresh runs up to three che
 
 Use **Web sign-in only** to open the provider's site in the selected Chrome profile without installing a CLI or replacing a local session. Use **Sign in now** for a CLI session. When Codex is missing, its separate preparation button can download and verify the CLI before you begin signing in.
 
+## Codex API and ChatGPT
+
+When Codex uses a custom API or Orbit Local Router, the Accounts panel shows **Using API**. The ChatGPT account that matches the local sign-in is labeled **Saved session**. Adding a backup account leaves the current connection in place.
+
+- To change only the connection, select **Switch to ChatGPT**. Check the target file in **Preview changes** and select **Confirm changes**. Orbit restores the default OpenAI provider and clears the custom model selection. You may still need to sign in.
+- To use a particular ChatGPT account, select **Switch** on its saved card. This also returns Codex to the OpenAI provider. Removing an API connection from Orbit alone does not change the provider in Codex.
+- If a running Codex client still shows the old provider, finish your work and reopen the client. **Restore** rolls back configuration changes only. It leaves the current sign-in in place.
+
+Orbit pauses automatic switching and task recovery while a custom API or Local Router is selected. If Orbit cannot read or parse `config.toml`, it also pauses recovery. Correct the file and reload the configuration before relying on automatic switching.
+
 ## Codex sessions
 
-Use **Add from Chrome → Sign in now** to add an account. Your first sign-in becomes active. If you already have a Codex session, Orbit saves a different account or workspace as a backup without changing your active session. **Sign in again** on a backup also leaves the active account in place. Select **Switch** to change accounts manually, or enable **Auto-switch accounts & continue agent** for confirmed quota failures.
+Use **Add from Chrome → Sign in now** to add an account. With the default OpenAI connection, your first sign-in becomes active. If you already have a Codex session, Orbit saves a different account or workspace as a backup without changing your active session. **Sign in again** on a backup also leaves the active account in place. Select **Switch** to change accounts manually, or enable **Auto-switch accounts & continue agent** for confirmed quota failures.
 
 Save the account in Orbit once and leave Orbit running. Every 15 seconds, Orbit checks for changes to `%USERPROFILE%\.codex\auth.json`. When Codex writes a newer session that can be renewed, Orbit updates the encrypted copy for the same account and workspace. The Accounts panel can stay closed. The background check skips custom `CODEX_HOME` directories and never adds a new account.
 

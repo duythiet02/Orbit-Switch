@@ -281,6 +281,8 @@ export default function AppAccountsPanel({
   onMessage,
   privacy,
   codexResume,
+  codexApi,
+  onProviderReset,
   onRegisterRefresh,
 }) {
   const [data, setData] = useState(null);
@@ -323,6 +325,14 @@ export default function AppAccountsPanel({
     }
   }
 
+  async function showResult(res) {
+    if (res.notice) {
+      if (!res.provider_reset || !onMessage) setNotice(res.notice);
+      onMessage?.(res.notice);
+    }
+    if (res.provider_reset) await onProviderReset?.();
+  }
+
   async function call(op = "read", id = "", label = "", profile = "") {
     const res = await invoke("app_accounts", {
       app: appId,
@@ -337,10 +347,7 @@ export default function AppAccountsPanel({
       setDesktopKey((n) => n + 1);
       setQuotaTick((n) => n + 1);
     }
-    if (res.notice) {
-      setNotice(res.notice);
-      onMessage?.(res.notice);
-    }
+    await showResult(res);
     return res;
   }
 
@@ -395,12 +402,10 @@ export default function AppAccountsPanel({
           label: targetLabel || "",
           switchId: appId === "codex" ? switchId : null,
         });
+        if (!mountedRef.current) return;
         setData(res);
         if (appId === "codex") setQuotaTick((n) => n + 1);
-        if (res.notice) {
-          setNotice(res.notice);
-          onMessage?.(res.notice);
-        }
+        await showResult(res);
       } finally {
         setLoggingIn(false);
       }
@@ -493,6 +498,7 @@ export default function AppAccountsPanel({
       ? tr("Đếm ngược")
       : codexWaiting
         ? codexWaitReason === "quota_read_error" ||
+          codexWaitReason === "config_error" ||
           codexWaitReason === "backup_auth_error" ||
           codexWaitReason === "mixed_quota_and_errors" ||
           codexWaitReason === "live_account" ||
@@ -500,9 +506,11 @@ export default function AppAccountsPanel({
           ? tr("Cần kiểm tra")
           : codexWaitReason === "no_backups"
             ? tr("Thiếu dự phòng")
-            : ["client_busy", "lock_busy", "history_busy"].includes(codexWaitReason)
-              ? tr("Đang xử lý khác · đợi thử lại")
-              : tr("Đang chờ quota")
+            : codexWaitReason === "api_mode"
+              ? tr("Tạm dừng")
+              : ["client_busy", "lock_busy", "history_busy"].includes(codexWaitReason)
+                ? tr("Đang xử lý khác · đợi thử lại")
+                : tr("Đang chờ quota")
         : codexAutoOn
           ? tr("Đang theo dõi")
           : codexErrorPhase || resume.error
@@ -579,10 +587,10 @@ export default function AppAccountsPanel({
               {tr("Tài khoản")} {info.name}
             </h2>
             <span
-              className={"googleNow" + (data?.has_live ? "" : " off")}
-              title={privacy ? "" : data?.active_label || tr("Chưa có phiên đăng nhập")}
+              className={"googleNow" + (data?.has_live && !codexApi ? "" : " off")}
+              title={privacy || codexApi ? "" : data?.active_label || tr("Chưa có phiên đăng nhập")}
             >
-              {data?.has_live ? (
+              {codexApi ? tr("Đang dùng API") : data?.has_live ? (
                 <>
                   <span className="dot" />
                   <Check /> {privacy ? "••••••" : data.active_label}
@@ -837,7 +845,8 @@ export default function AppAccountsPanel({
           {list.length > 0 ? (
             <div className="accountgrid">
               {list.map((card) => {
-                const isActive = data?.has_live && data?.active_id === card.id;
+                const isLive = data?.has_live && data?.active_id === card.id;
+                const isActive = isLive && !codexApi;
                 return (
                   <section
                     key={card.id}
@@ -853,9 +862,10 @@ export default function AppAccountsPanel({
                             : tr("Chưa liên kết Chrome")}
                         </small>}
                       </div>
-                      {isActive ? (
+                      {isLive ? (
                         <span className="badge">
-                          <Check /> {tr("Đang dùng")}
+                          {isActive && <Check />}
+                          {isActive ? tr("Đang dùng") : tr("Phiên đã lưu")}
                         </span>
                       ) : (
                         <button
@@ -916,7 +926,7 @@ export default function AppAccountsPanel({
                       >
                         <Chrome /> {tr("Đăng nhập lại")}
                       </button>
-                      {appId === "codex" && !isActive && card.has_snapshot && !privacy && (
+                      {appId === "codex" && !codexApi && !isLive && card.has_snapshot && !privacy && (
                         <AutoResumeButton card={card} control={resume} busy={busy} />
                       )}
                       {isActive

@@ -164,6 +164,20 @@ pub fn toml(f: &Option<String>) -> R<DocumentMut> {
         .map_err(|_| "Không đọc được TOML của Codex".into())
 }
 
+fn codex_provider(doc: &DocumentMut) -> R<&str> {
+    match doc.get("model_provider") {
+        None => Ok("openai"),
+        Some(item) => item
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| "Không đọc được TOML của Codex".into()),
+    }
+}
+
+pub fn codex_official(file: &Option<String>) -> R<bool> {
+    Ok(codex_provider(&toml(file)?)? == "openai")
+}
+
 pub fn root(url: &str) -> &str {
     url.trim_end_matches('/')
         .strip_suffix("/v1")
@@ -277,10 +291,7 @@ fn looks_like_router(url: &str, key_hint: &str) -> bool {
 pub fn status(app: &str, f: &Files) -> R<Value> {
     if app == "codex" {
         let t = toml(&f[0])?;
-        let id = t
-            .get("model_provider")
-            .and_then(|s| s.as_str())
-            .unwrap_or("openai");
+        let id = codex_provider(&t)?;
         let official = id == "openai";
         let base_url = t
             .get("model_providers")
@@ -675,12 +686,25 @@ pub fn project(app: &str, old: &Files, p: Option<&Profile>) -> R<Files> {
                 d["model_provider"] = value("orbit_direct");
                 d["model"] = value(&p.model);
             } else {
-                if d.get("model_provider").and_then(|i| i.as_str()) == Some("orbit_direct") {
+                let provider = codex_provider(&d)?;
+                let orbit = provider == "orbit_direct";
+                if provider != "openai" {
+                    // Clear the API model selection, but keep independent review settings.
+                    if let Some(model) = d.get("model").and_then(|i| i.as_str()) {
+                        if d.get("review_model").and_then(|i| i.as_str()) == Some(model) {
+                            d.remove("review_model");
+                        }
+                    }
                     d.remove("model");
+                    d.remove("model_provider");
                 }
-                d.remove("model_provider");
-                if let Some(t) = d.get_mut("model_providers").and_then(|i| i.as_table_mut()) {
-                    t.remove("orbit_direct");
+                if orbit {
+                    if let Some(t) = d
+                        .get_mut("model_providers")
+                        .and_then(|i| i.as_table_like_mut())
+                    {
+                        t.remove("orbit_direct");
+                    }
                 }
             }
             next[0] = Some(d.to_string());

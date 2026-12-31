@@ -7,8 +7,8 @@
     <a href="https://github.com/duythiet02/Orbit-Switch/stargazers"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/stars.svg" height="32" alt="GitHub stars"></a>
     <a href="https://github.com/duythiet02/Orbit-Switch/forks"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/forks.svg" height="32" alt="GitHub forks"></a>
   </p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.15/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.15">v0.6.15 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.16/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.16">v0.6.16 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
   <p><a href="https://duythiet02.github.io/Orbit-Switch/">Website</a> · <a href="docs/images/tour.gif">Screenshot tour</a></p>
 </div>
 
@@ -18,13 +18,19 @@
 
 ## Get started
 
-1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.15/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
+1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.16/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
 2. Select an app in the sidebar. Use **Accounts** to manage sign-ins or **Add API** to configure a provider.
 3. Choose a compatible connection and select **Apply**. For automatic failover, start **Local Router** and add a fallback step.
 
 Orbit opens in English by default. Choose Vietnamese under **Settings & backup** to switch languages. Orbit remembers your choice.
 
-### New in v0.6.15 · Recover an Antigravity Desktop task after a quota limit
+### New in v0.6.16 · Switch Codex back to ChatGPT
+
+When Codex uses a custom API or Orbit Local Router, the Accounts panel shows **Using API**. To return to ChatGPT, select **Switch to ChatGPT**, review the configuration change and select **Confirm changes**. To use a specific saved account, select **Switch** on its card.
+
+Orbit pauses automatic account switching while Codex uses an API or Orbit cannot read the configuration. [How Codex connections and saved sessions work](docs/ACCOUNT-TOOLS.md#codex-api-and-chatgpt)
+
+### Recover an Antigravity Desktop task after a quota limit
 
 When Antigravity reports that a task stopped because its quota ran out, Orbit can switch to a saved account and ask Desktop to continue **in the original conversation**. Desktop stays open. Orbit checks the task, account and remaining quota, then requests continuation once to prevent a loop.
 
@@ -38,7 +44,7 @@ Recovery needs a new quota error from Desktop and a backup with quota left in ev
 
 ### Add Codex accounts without switching
 
-In **Codex**, choose **Add from Chrome → Sign in now**. Your first account becomes active. Once you have an active session, Orbit saves each additional account or workspace as an encrypted backup. Using **Sign in again** on a backup also keeps your current session in place.
+In **Codex**, choose **Add from Chrome → Sign in now**. With the default OpenAI connection, your first sign-in becomes active. Once you have an active session, Orbit saves each additional account or workspace as an encrypted backup. Using **Sign in again** on a backup also keeps your current session in place.
 
 - **Switch manually** with **Switch** on the account you want to use.
 - **Switch automatically** by enabling **Auto-switch accounts & continue agent**. After a confirmed quota failure, Orbit skips blocked accounts and accounts with an exhausted quota window. It picks the eligible backup with the earliest upcoming reset. Unknown reset times come last. Ties follow saved order, regardless of plan or remaining percentage.
@@ -82,7 +88,7 @@ Continuing a conversation with a backup account shares its context with that acc
 
 **Antigravity setup** — Sign in to Antigravity with your linked Chrome profile. If Orbit cannot find the CLI, it downloads the Windows x64 binary directly from Google (about 320 MB), verifies its SHA-512 digest, and continues automatically. Switching to a saved session also triggers setup if needed.
 
-**Upgrading to v0.6.15** — On v0.6.6–v0.6.14, approve the update and Orbit will restart automatically. On v0.6.2–v0.6.5, click the version in the sidebar, select **Update Orbit**, then close and reopen Orbit manually. On v0.6.1 or earlier, download the executable above. Orbit checks GitHub at startup and every six hours, waits for your approval and verifies the SHA-256 digest before installing. Optional Authenticode signature enforcement can be enabled at build time with `ORBIT_REQUIRE_SIGNED_UPDATES=1`.
+**Upgrading to v0.6.16** — On v0.6.6–v0.6.15, approve the update and Orbit will restart automatically. On v0.6.2–v0.6.5, click the version in the sidebar, select **Update Orbit**, then close and reopen Orbit manually. On v0.6.1 or earlier, download the executable above. Orbit checks GitHub at startup and every six hours, waits for your approval and verifies the SHA-256 digest before installing. Optional Authenticode signature enforcement can be enabled at build time with `ORBIT_REQUIRE_SIGNED_UPDATES=1`.
 
 <details>
 <summary>Verify the unsigned Windows executable</summary>
@@ -95,7 +101,7 @@ Run this command in PowerShell from the download folder and compare the result w
 (Get-FileHash .\Orbit.exe -Algorithm SHA256).Hash
 ```
 
-`6579C69080EC9C012E34C90759953765C70027F4D752C865B89961289CF25F1A`
+`C5DD4EE5146941E695D351BEF4DA9612A963D081949E2C8AC5C4BBD720A19AC4`
 
 </details>
 

@@ -175,6 +175,16 @@ test("BUG-06, BUG-10, BUG-15, BUG-30 runtime formatters", () => {
   );
 });
 
+test("API mode and unreadable config are not presented as a ChatGPT quota issue", () => {
+  for (const [reason, message] of [
+    ["api_mode", messages.resumeProvider],
+    ["config_error", messages.resumeConfig],
+  ]) {
+    assert.equal(formatWaitReason({ wait_reason: reason }), message);
+    assert.notEqual(message, waitReasonMessages.quota_exhausted);
+  }
+});
+
 test("BUG-26: all codexResumeLogic strings exist in en.json", () => {
   const en = JSON.parse(
     fs.readFileSync(path.resolve(process.cwd(), "src/lib/en.json"), "utf8"),

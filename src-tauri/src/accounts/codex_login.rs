@@ -217,6 +217,12 @@ fn commit_session(
         save_book(dir, &book)?;
         return Ok(sanitize_response("codex", home, &book, BACKUP_SAVED));
     }
+    let notice = "Đã lưu phiên mã hóa Windows DPAPI. Lần sau chỉ cần bấm Chuyển.";
+    if switch_id.is_some() {
+        return codex_session::activate(home, dir, &book, &previous, &fresh, notice, || {
+            save_book(dir, &book)
+        });
+    }
     write_opt(&path, &fresh)?;
     if let Err(error) = save_book(dir, &book) {
         if read_opt(&path)? == fresh {
@@ -224,12 +230,7 @@ fn commit_session(
         }
         return Err(error);
     }
-    Ok(sanitize_response(
-        "codex",
-        home,
-        &book,
-        "Đã lưu phiên mã hóa Windows DPAPI. Lần sau chỉ cần bấm Chuyển.",
-    ))
+    Ok(sanitize_response("codex", home, &book, notice))
 }
 
 #[test]
@@ -320,6 +321,18 @@ mod session_tests {
     use super::*;
     use base64::Engine;
 
+    const DIRECT: &str = r#"model_provider = "orbit_direct"
+model = "gateway-model"
+review_model = "gateway-model"
+web_search = "live"
+[model_providers.orbit_direct]
+name = "Orbit Direct"
+base_url = "http://127.0.0.1:1/v1"
+experimental_bearer_token = "fixture-only"
+[model_providers.keep]
+name = "Unrelated"
+"#;
+
     fn session(user: &str, issued: u64) -> String {
         let claims = json!({
             "email": format!("{user}@example.com"),
@@ -335,6 +348,167 @@ mod session_tests {
         json!({"tokens":{"account_id":"shared","id_token":jwt,"access_token":jwt,
             "refresh_token":format!("fixture-{user}-{issued}")}})
         .to_string()
+    }
+
+    #[test]
+    fn same_card_exits_direct_without_rewriting_live_auth_and_undo_only_contains_config() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join("store");
+        let path = home.join(".codex/auth.json");
+        let cfg = home.join(".codex/config.toml");
+        let original = Some(session("a", 1));
+        commit_session(home, &dir, "Default", "", None, original, None).unwrap();
+        let renewed = Some(session("a", 2));
+        write_opt(&path, &renewed).unwrap();
+        let _guard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        fs::write(&cfg, DIRECT).unwrap();
+        let switch = || app_accounts_at(home, &dir, "codex", "switch", "a@example.com", "", "");
+        let result = switch().unwrap();
+        assert_eq!(result["provider_reset"], true);
+        assert_eq!(result["active_id"], "a@example.com");
+        assert!(!result.to_string().contains("fixture-"));
+        assert_eq!(read_opt(&path).unwrap(), renewed);
+        let now = read_opt(&cfg).unwrap();
+        let doc = config::toml(&now).unwrap();
+        assert!(config::codex_official(&now).unwrap());
+        assert!(!doc.contains_key("model") && !doc.contains_key("review_model"));
+        assert!(!doc["model_providers"]
+            .as_table()
+            .unwrap()
+            .contains_key("orbit_direct"));
+        assert_eq!(
+            doc["model_providers"]["keep"]["name"].as_str(),
+            Some("Unrelated")
+        );
+        assert_eq!(doc["web_search"].as_str(), Some("live"));
+        let undo = dir.join("codex.undo");
+        let backup = load::<Undo>(&undo).unwrap().unwrap();
+        assert_eq!(
+            backup.restore(&[cfg], &vec![now]).unwrap(),
+            vec![Some(DIRECT.into())]
+        );
+        let saved = fs::read(&undo).unwrap();
+        assert!(!String::from_utf8_lossy(&saved).contains("fixture-only"));
+        assert!(switch().unwrap()["provider_reset"].is_null());
+        assert_eq!(fs::read(undo).unwrap(), saved);
+    }
+
+    #[test]
+    fn backup_login_preserves_api_and_only_explicit_switch_changes_both_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join("store");
+        let path = home.join(".codex/auth.json");
+        let cfg = home.join(".codex/config.toml");
+        let current = Some(session("a", 1));
+        let target = Some(session("b", 2));
+        write_opt(&path, &current).unwrap();
+        fs::write(&cfg, DIRECT).unwrap();
+        commit_session(
+            home,
+            &dir,
+            "Default",
+            "",
+            current.clone(),
+            target.clone(),
+            None,
+        )
+        .unwrap();
+        app_accounts_at(home, &dir, "codex", "read", "", "", "").unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), DIRECT);
+        assert_eq!(read_opt(&path).unwrap(), current);
+        let switch = || app_accounts_at(home, &dir, "codex", "switch", "b@example.com", "", "");
+        fs::write(&cfg, "model_provider = [").unwrap();
+        assert!(switch().is_err());
+        assert_eq!(read_opt(&path).unwrap(), current);
+        fs::write(&cfg, DIRECT).unwrap();
+        let lock = config_guard(&dir).unwrap();
+        assert!(switch().is_err());
+        drop(lock);
+        // Simulate an unwritable undo destination after the auth write.
+        let undo = dir.join("codex.undo");
+        fs::create_dir(&undo).unwrap();
+        assert!(switch().is_err());
+        assert_eq!(read_opt(&path).unwrap(), current);
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), DIRECT);
+        fs::remove_dir(undo).unwrap();
+        assert_eq!(switch().unwrap()["provider_reset"], true);
+        assert_eq!(read_opt(&path).unwrap(), target);
+        assert!(config::codex_official(&read_opt(&cfg).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn explicit_chrome_switch_preserves_custom_provider_and_rejects_wrong_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join("store");
+        let path = home.join(".codex/auth.json");
+        let cfg = home.join(".codex/config.toml");
+        let current = Some(session("a", 1));
+        write_opt(&path, &current).unwrap();
+        let custom = DIRECT.replace("orbit_direct", "OpenAI");
+        fs::write(&cfg, &custom).unwrap();
+        let id = "b@example.com";
+        app_accounts_at(home, &dir, "codex", "save_card", "", id, "Default").unwrap();
+        let login = |user| {
+            commit_session(
+                home,
+                &dir,
+                "Default",
+                id,
+                current.clone(),
+                Some(session(user, 2)),
+                Some(id),
+            )
+        };
+        assert_eq!(login("c").unwrap_err(), SWITCH_MISMATCH);
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), custom);
+        assert_eq!(read_opt(&path).unwrap(), current);
+        let result = login("b").unwrap();
+        assert_eq!(result["provider_reset"], true);
+        assert_eq!(result["active_id"], id);
+        let after = read_opt(&cfg).unwrap();
+        assert!(config::codex_official(&after).unwrap());
+        assert!(after.unwrap().contains("[model_providers.OpenAI]"));
+    }
+
+    #[test]
+    fn concurrent_desktop_refresh_or_provider_change_is_never_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join("store");
+        let path = home.join(".codex/auth.json");
+        let cfg = home.join(".codex/config.toml");
+        let current = Some(session("a", 1));
+        let book = AppAccountBook::default();
+        let next = Some(session("b", 2));
+        write_opt(&path, &current).unwrap();
+        fs::write(&cfg, DIRECT).unwrap();
+        let external = Some("model_provider = 'other'".into());
+        assert!(
+            codex_session::activate(home, &dir, &book, &current, &next, "", || write_opt(
+                &cfg, &external
+            ))
+            .is_err()
+        );
+        assert_eq!(read_opt(&cfg).unwrap(), external);
+        assert_eq!(read_opt(&path).unwrap(), current);
+        let newer = Some(session("c", 3));
+        assert!(
+            codex_session::activate(home, &dir, &book, &current, &next, "", || write_opt(
+                &path, &newer
+            ))
+            .is_err()
+        );
+        assert_eq!(read_opt(&path).unwrap(), newer);
+        assert_eq!(read_opt(&cfg).unwrap(), external);
+        assert!(!dir.join("codex.undo").exists());
     }
 
     #[test]

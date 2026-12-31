@@ -105,9 +105,9 @@ export default function App() {
     }
   }
 
-  async function loadApp(targetApp = appId) {
+  async function loadApp(targetApp = appId, keepView = false) {
     const seq = ++loadSeq.current;
-    setData(null);
+    if (!keepView) setData(null);
     setError("");
     try {
       const res = await invoke("manage", {
@@ -289,7 +289,9 @@ export default function App() {
       await refreshRouter();
       setNote(
         action === "delete"
-          ? tr("Đã xóa kết nối khỏi kho Orbit.")
+          ? targetApp === "codex" && snap?.state?.mode === "direct"
+            ? tr("Đã xóa khỏi kho. Codex vẫn dùng API. Chọn Chuyển trên thẻ tài khoản để dùng ChatGPT.")
+            : tr("Đã xóa kết nối khỏi kho Orbit.")
           : id === "router" || id.startsWith("router:")
             ? `${tr("Đã trỏ")} ${APPS[targetApp].name} ${tr("về Local Router. Hãy bật Router và khởi động lại ứng dụng nếu cần.")}`
             : targetApp === "open"
@@ -686,6 +688,8 @@ export default function App() {
                   key={appId}
                   appId={appId}
                   codexResume={codexResume}
+                  codexApi={appId === "codex" && data?.app === appId && data.state?.official === false}
+                  onProviderReset={() => loadApp(appId, true)}
                   onRegisterRefresh={(fn) => {
                     codexRefreshRef.current = fn;
                   }}

@@ -1,6 +1,8 @@
 export const messages = {
   resumeHistory:
     "Không đọc được lịch sử. Mở cuộc trò chuyện cục bộ đã lưu trên Codex Desktop mới nhất.",
+  resumeProvider: "Codex đang dùng API. Chuyển về ChatGPT để tự tiếp tục.",
+  resumeConfig: "Không đọc được cấu hình Codex. Kiểm tra config.toml trước khi tự chuyển.",
   resumeDesktop:
     "Không xác minh được cửa sổ Codex Desktop đang giữ cuộc trò chuyện này.",
   resumeOther: "Còn task khác hoặc tin nhắn đang chờ. Đã dừng tự tiếp tục.",
@@ -36,6 +38,8 @@ export const messages = {
 };
 
 export const waitReasonMessages = {
+  api_mode: messages.resumeProvider,
+  config_error: messages.resumeConfig,
   client_busy: "Đang chờ task, hàng đợi hoặc CLI Codex khác hoàn tất. Phiên hiện tại được giữ nguyên.",
   desktop_unverified: "Chưa xác minh được Codex Desktop đang giữ cuộc trò chuyện. Orbit sẽ kiểm tra lại.",
   live_account: "Chưa xác minh được tài khoản Codex hiện tại. Kiểm tra đăng nhập trong Desktop.",
