@@ -584,7 +584,7 @@ export default function AccountsPanel({
                 ? tr("Cần lưu phiên ít nhất 2 tài khoản để tự chuyển.")
                 : `${tr("Tự làm mới 2 phút (45s khi ≤ 20%)")} · ${
                     options.hotSwitch
-                      ? tr("Chỉ chuyển phiên CLI khi Antigravity không có tiến trình xử lý tác vụ.")
+                      ? tr("Cho phép chuyển phiên CLI khi Antigravity đang mở nhưng không có tác vụ đang chạy hoặc đang chờ.")
                       : tr("Chuyển nền khi đã đóng Antigravity và agy")
                   }`
               : tr("Gạt bật để tự làm mới quota & gói, tự chuyển sang tài khoản còn nhiều hạn mức nhất khi rảnh.")

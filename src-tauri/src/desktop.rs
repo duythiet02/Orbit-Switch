@@ -441,15 +441,22 @@ fn is_shell_or_terminal(name: &str) -> bool {
     .any(|s| name.eq_ignore_ascii_case(s))
 }
 
-// A quiet service can be waiting for the network. Only allow a CLI change
-// when no worker exists. Never stop Desktop's managed workers.
+// Desktop's supervised hub stays open between tasks. It must never be killed
+// or restarted to refresh the CLI credentials.
+#[derive(Debug, PartialEq, Eq)]
 pub struct AgyHotReload {
     roots: Vec<ProcId>,
     services: Vec<ProcId>,
 }
 impl AgyHotReload {
-    pub fn safe_cli_change(&self) -> bool {
-        !self.roots.is_empty() && self.services.is_empty()
+    fn require_idle(&self, home: &Path) -> R<()> {
+        if self.roots.is_empty() {
+            return Err(accounts::AGY_TASKS_UNKNOWN.into());
+        }
+        if !self.services.is_empty() {
+            accounts::require_agy_idle_tasks(home)?;
+        }
+        Ok(())
     }
 }
 
@@ -617,11 +624,27 @@ fn snapshot_agy_processes() -> R<Option<(Vec<ProcId>, Vec<ProcId>)>> {
         }
     }
 
+    // Process enumeration order is not stable between the two checks.
+    roots.sort_unstable_by_key(|p| p.pid);
+    services.sort_unstable_by_key(|p| p.pid);
     Ok(Some((roots, services)))
 }
 
-pub fn inspect_agy_hot_reload() -> R<Option<AgyHotReload>> {
-    Ok(snapshot_agy_processes()?.map(|(roots, services)| AgyHotReload { roots, services }))
+pub async fn inspect_agy_hot_reload(home: &Path) -> R<Option<AgyHotReload>> {
+    let home = home.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let snapshot = snapshot_agy_processes().map_err(|_| {
+            "Đã hoãn chuyển nhanh vì có CLI riêng hoặc chưa xác minh được dịch vụ Antigravity. Orbit sẽ tự kiểm tra lại."
+        })?;
+        let Some((roots, services)) = snapshot else {
+            return Ok(None);
+        };
+        let desktop = AgyHotReload { roots, services };
+        desktop.require_idle(&home)?;
+        Ok(Some(desktop))
+    })
+    .await
+    .map_err(|_| accounts::AGY_TASKS_UNKNOWN)?
 }
 
 // Check both native executables and script-hosted CLIs using pure Win32 inspection.
@@ -1116,7 +1139,7 @@ fn kill_job_attaches_and_terminates_child() {
 }
 
 #[test]
-fn agy_switch_requires_absent_workers() {
+fn agy_switch_recognizes_only_supervised_services() {
     assert!(is_antigravity_root(
         "Antigravity.exe",
         r#""C:\Antigravity.exe""#
@@ -1142,6 +1165,16 @@ fn agy_switch_requires_absent_workers() {
         "agy.exe",
         "agy.exe --hub --hub-port=54321 --app_data_dir=antigravity-cli"
     ));
+    assert!(is_supervised_agy_service(
+        "language_server.exe",
+        "language_server.exe --standalone --subclient_type hub --app_data_dir antigravity"
+    ));
+}
+
+#[test]
+fn agy_switch_requires_verified_hub_and_idle_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
     let mut app = AgyHotReload {
         roots: vec![ProcId {
             pid: 1,
@@ -1150,11 +1183,107 @@ fn agy_switch_requires_absent_workers() {
         }],
         services: Vec::new(),
     };
-    assert!(app.safe_cli_change());
+    app.require_idle(home).unwrap();
     app.services.push(ProcId {
         pid: 2,
         started: 2,
         exe: "agy.exe".into(),
     });
-    assert!(!app.safe_cli_change());
+    assert_eq!(
+        app.require_idle(home).unwrap_err(),
+        accounts::AGY_TASKS_UNKNOWN
+    );
+    let folder = home.join(".gemini/antigravity");
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("conversation_summaries.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert!(app.require_idle(home).is_err());
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE conversation_summaries (
+             status TEXT, not_fully_idle INTEGER, killed INTEGER,
+             parent_conversation_id TEXT
+         );
+         INSERT INTO conversation_summaries VALUES ('CASCADE_RUN_STATUS_RUNNING',1,0,'');",
+    )
+    .unwrap();
+    assert!(app.require_idle(home).is_err());
+    // A quota stop can leave Desktop and its hub running with no active turn.
+    db.execute_batch(
+        "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0;",
+    )
+    .unwrap();
+    app.require_idle(home).unwrap();
+    // A child can start between the two probes, even if the parent is idle.
+    db.execute_batch(
+        "INSERT INTO conversation_summaries VALUES ('CASCADE_RUN_STATUS_RUNNING',0,0,'parent');",
+    )
+    .unwrap();
+    assert!(app.require_idle(home).is_err());
+    db.execute_batch(
+        "UPDATE conversation_summaries SET killed=1 WHERE parent_conversation_id='parent';",
+    )
+    .unwrap();
+    app.require_idle(home).unwrap();
+    db.execute_batch("UPDATE conversation_summaries SET not_fully_idle=1;")
+        .unwrap();
+    assert!(app.require_idle(home).is_err());
+    db.execute_batch("UPDATE conversation_summaries SET not_fully_idle=0;
+                      ALTER TABLE conversation_summaries ADD COLUMN has_waiting_steps INTEGER DEFAULT 1;").unwrap();
+    assert!(app.require_idle(home).is_err());
+    db.execute_batch("UPDATE conversation_summaries SET has_waiting_steps=0;")
+        .unwrap();
+    app.require_idle(home).unwrap();
+    db.execute_batch("UPDATE conversation_summaries SET status='UNKNOWN';")
+        .unwrap();
+    assert_eq!(
+        app.require_idle(home).unwrap_err(),
+        accounts::AGY_TASKS_UNKNOWN
+    );
+    db.execute_batch("UPDATE conversation_summaries SET status=NULL;")
+        .unwrap();
+    assert!(app.require_idle(home).is_err());
+    drop(db);
+    fs::write(&path, b"damaged database").unwrap();
+    assert!(app.require_idle(home).is_err());
+}
+
+#[tokio::test]
+#[ignore = "Read-only check with Antigravity Desktop and its managed hub running"]
+async fn installed_agy_hub_preflight() {
+    let home = folder("USERPROFILE").unwrap();
+    let (roots, services) = snapshot_agy_processes()
+        .unwrap()
+        .expect("Open Antigravity Desktop");
+    assert!(!roots.is_empty() && !services.is_empty());
+    let state = AgyHotReload { roots, services };
+    let live = state.require_idle(&home);
+    assert_ne!(
+        live.as_ref().err().map(String::as_str),
+        Some(accounts::AGY_TASKS_UNKNOWN)
+    );
+    println!(
+        "Desktop task check: {}",
+        if live.is_ok() { "idle" } else { "busy" }
+    );
+
+    // Use real Windows process identities with an isolated activity database.
+    // This test never calls login, reads a credential or switches accounts.
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join(".gemini/antigravity");
+    fs::create_dir_all(&base).unwrap();
+    let db = rusqlite::Connection::open(base.join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries(status TEXT, not_fully_idle INTEGER, killed INTEGER);
+         INSERT INTO conversation_summaries VALUES ('CASCADE_RUN_STATUS_RUNNING',1,0);",
+    )
+    .unwrap();
+    assert!(inspect_agy_hot_reload(dir.path()).await.is_err());
+    db.execute_batch(
+        "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0;",
+    )
+    .unwrap();
+    let first = inspect_agy_hot_reload(dir.path()).await.unwrap().unwrap();
+    let second = inspect_agy_hot_reload(dir.path()).await.unwrap().unwrap();
+    assert!(first == second && second == state);
 }

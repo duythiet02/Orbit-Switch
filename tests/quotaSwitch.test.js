@@ -62,6 +62,32 @@ function pick(target, active = card("a", 0.1, 0.8), limit = 10) {
     now,
   );
 }
+test("an exhausted Antigravity window retries with a usable backup while the hub stays open", () => {
+  const active = card("a", 0, 0.8);
+  const backup = card("b", 0.7, 0.6);
+  const state = { active: active.email, list: [active, card("c", 1, 0), backup] };
+  const retry = now + nextPoll(active, 0, now);
+  assert.equal(retry - now, 45_000);
+  assert.equal(chooseAccount(state, 5, retry), backup);
+  for (const background of [true, false]) {
+    const action = rotationAction(
+      {
+        eligible: true,
+        automatic: true,
+        expected: active.email,
+        actual: state.active,
+        options: { hotSwitch: true, background: true, rotation: true },
+        background,
+        lastAttempt: 0,
+      },
+      retry,
+    );
+    assert.equal(action, background ? "background_switch" : "auto_switch");
+  }
+  active.rows[0].fraction = 1;
+  assert.equal(chooseAccount(state, 5, retry), null);
+});
+
 test("disabled, unknown thresholds and healthy accounts never switch", () => {
   for (const limit of [0, 4, 101, null])
     assert.equal(pick(card("b", 1, 1), undefined, limit), null);

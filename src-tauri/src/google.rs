@@ -1216,14 +1216,14 @@ pub async fn google_accounts(
     let _lock = mode.map(|_| desktop::lock_change()).transpose()?;
     let reloader = match mode {
         Some(AgySwitch::AutomaticHot) => {
-            let r = desktop::inspect_agy_hot_reload()?;
-            if r.as_ref().is_some_and(|x| !x.safe_cli_change()) {
-                return Err(
-                    "Đã hoãn chuyển nhanh vì Antigravity đang xử lý tác vụ. Sẽ thử lại khi rảnh."
-                        .into(),
-                );
+            if !expected.as_deref().is_some_and(email_ok) {
+                return Err("Trạng thái đăng nhập đã thay đổi. Hãy tải lại.".into());
             }
-            r
+            let snapshot = desktop::inspect_agy_hot_reload(&folder("USERPROFILE")?).await?;
+            if snapshot.is_some() {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            snapshot
         }
         Some(AgySwitch::Automatic) if op == "background_switch" => {
             if !expected.as_ref().is_some_and(|e| email_ok(e)) || !desktop::agy_idle() {
@@ -1390,7 +1390,7 @@ async fn accounts_action(
                 return Err("Không tìm thấy tài khoản.".into());
             }
             let target_snap = switch_target(&vault, &email)?.clone();
-            if op == "background_switch" {
+            if op == "background_switch" || mode == AgySwitch::AutomaticHot {
                 let source = book
                     .list
                     .iter()
@@ -1425,12 +1425,12 @@ async fn accounts_action(
             } else if mode == AgySwitch::Automatic && !desktop::agy_idle() {
                 return Err(desktop::DEFERRED.into());
             }
+            // Re-read the task flags after the CLI status probe. A new task or
+            // a restarted hub invalidates the earlier decision to switch.
             if mode == AgySwitch::AutomaticHot
-                && desktop::inspect_agy_hot_reload()?
-                    .as_ref()
-                    .is_some_and(|x| !x.safe_cli_change())
+                && desktop::inspect_agy_hot_reload(&home).await? != reloader
             {
-                return Err(desktop::DEFERRED.into());
+                return Err(accounts::AGY_TASKS_UNKNOWN.into());
             }
             // Save the outgoing account before changing the credential slot.
             let prev_snap = capture_live_snapshot(&home);

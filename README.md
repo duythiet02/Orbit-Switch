@@ -7,8 +7,8 @@
     <a href="https://github.com/duythiet02/Orbit-Switch/stargazers"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/stars.svg" height="32" alt="GitHub stars"></a>
     <a href="https://github.com/duythiet02/Orbit-Switch/forks"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/forks.svg" height="32" alt="GitHub forks"></a>
   </p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.13/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.13">v0.6.13 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.14/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.14">v0.6.14 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
   <p><a href="https://duythiet02.github.io/Orbit-Switch/">Website</a> · <a href="docs/images/tour.gif">Screenshot tour</a></p>
 </div>
 
@@ -18,13 +18,22 @@
 
 ## Get started
 
-1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.13/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
+1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.14/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
 2. Select an app in the sidebar. Use **Accounts** to manage sign-ins or **Add API** to configure a provider.
 3. Choose a compatible connection and select **Apply**. For automatic failover, start **Local Router** and add a fallback step.
 
 Orbit opens in English by default. Choose Vietnamese under **Settings & backup** to switch languages. Orbit remembers your choice.
 
-### New in v0.6.13 · Add Codex accounts without switching
+### New in v0.6.14 · Switch CLI accounts while Antigravity Desktop is idle
+
+After a task stops at a quota limit, Antigravity can keep its background service running. Orbit now checks task status twice, including child agents, so an idle service alone no longer blocks an automatic CLI switch.
+
+1. In **Antigravity**, enable **Auto-switch accounts** and choose a quota threshold.
+2. Open **Account tools** with **Ctrl + Shift + K** and enable **Allow CLI switching while Antigravity is open with no running or pending tasks**.
+
+Orbit waits and checks again if work is running or pending, a separate CLI is open, or it cannot verify the task state. This changes the CLI session only. If Desktop still shows the previous account, save your work and reopen it. [Check backup eligibility](docs/ACCOUNT-TOOLS.md#account-tools)
+
+### Add Codex accounts without switching
 
 In **Codex**, choose **Add from Chrome → Sign in now**. Your first account becomes active. Once you have an active session, Orbit saves each additional account or workspace as an encrypted backup. Using **Sign in again** on a backup also keeps your current session in place.
 
@@ -53,7 +62,6 @@ The recovery test uses the real Codex app-server with simulated limits in a sepa
 
 - **Session protection.** Codex checks workspace identity before replacing a saved session. Orbit retries pending credential updates when the account list refreshes. Google sign-in confirms the new snapshot before reporting it as saved.
 - **Local Router OAuth Account Pool.** Opt in to **Codex OAuth Pool** or **Gemini CLI OAuth Pool** (or add `oauth:codex` / `oauth:gemini_cli` / individual saved accounts to Combo steps). Requests routed through Local Router use single-flight token refresh, quota reserve filtering, structured 429 vs. rate-limit classification with server reset timestamps, **Cache-first** grace retries, **By API key** / **By session** affinity, adaptive-TTFT **Stream Peek** before committing SSE headers, streaming token usage tracking, and `/backend-api/codex/responses` + `/v1/responses/compact` + `/orbit/status` endpoints.
-- **Antigravity CLI switching.** Automatic changes wait for Antigravity and its CLI to close by default. The optional CLI switch can proceed with a verified Desktop window open only when no worker is detected. Orbit leaves running workers alone. Desktop may need to be reopened to pick up a change.
 - **Codex Smart Auto Resume (Auto Pool &amp; global countdown).** Watch a single thread or enable continuous **Auto Pool** monitoring across actively held local Codex Desktop threads. Per-task recovery chains persist across restarts to avoid account ping-pong and reset automatically when the user starts a new turn. A global countdown banner (also reachable when a modal is open) offers **Switch now**, **Wait until idle**, and **Cancel** before closing Codex Desktop, backed by atomic multi-process receipts (`persist_noclobber`), crash recovery for stale pre-close claims, and synchronous durable cancellation records.
 - **Cancel OAuth sign-in** adds a **Cancel** / **Cancel sign-in** button while waiting for Chrome confirmation, aborting the helper and preserving the previous saved session.
 
@@ -71,7 +79,7 @@ Continuing a conversation with a backup account shares its context with that acc
 
 **Antigravity setup** — Sign in to Antigravity with your linked Chrome profile. If Orbit cannot find the CLI, it downloads the Windows x64 binary directly from Google (about 320 MB), verifies its SHA-512 digest, and continues automatically. Switching to a saved session also triggers setup if needed.
 
-**Upgrading to v0.6.13** — On v0.6.6–v0.6.12, approve the update and Orbit will restart automatically. On v0.6.2–v0.6.5, click the version in the sidebar, select **Update Orbit**, then close and reopen Orbit manually. On v0.6.1 or earlier, download the executable above. Orbit checks GitHub at startup and every six hours, waits for your approval and verifies the SHA-256 digest before installing. Optional Authenticode signature enforcement can be enabled at build time with `ORBIT_REQUIRE_SIGNED_UPDATES=1`.
+**Upgrading to v0.6.14** — On v0.6.6–v0.6.13, approve the update and Orbit will restart automatically. On v0.6.2–v0.6.5, click the version in the sidebar, select **Update Orbit**, then close and reopen Orbit manually. On v0.6.1 or earlier, download the executable above. Orbit checks GitHub at startup and every six hours, waits for your approval and verifies the SHA-256 digest before installing. Optional Authenticode signature enforcement can be enabled at build time with `ORBIT_REQUIRE_SIGNED_UPDATES=1`.
 
 <details>
 <summary>Verify the unsigned Windows executable</summary>
@@ -84,7 +92,7 @@ Run this command in PowerShell from the download folder and compare the result w
 (Get-FileHash .\Orbit.exe -Algorithm SHA256).Hash
 ```
 
-`759E33EFB2A101F6FD83C215F3155CE6D0FE0F1CEEF30F9151CA163A1F6F6DB2`
+`877C53895C8D716B572A22018489EA5439A5B9A612CE7E5C0136D580CA1FF390`
 
 </details>
 
@@ -167,9 +175,9 @@ Use <code>package.ps1 -Stage</code> to package into <code>src-tauri/target/packa
 
 The Tauri build remaps local Rust source paths to `/build`. Running `cargo build` directly bypasses that configuration. The packaging script checks for local paths before replacing the executable.
 
-There are eleven opt-in Rust tests. Select a test by name after checking its prerequisites.
+There are twelve opt-in Rust tests. Select a test by name after checking its prerequisites.
 
-- **Windows Desktop checks (2)**. The read-only `installed_codex_desktop_preflight` verifies an open packaged window. Optional environment variables `ORBIT_TEST_REQUIRE_WRITER` and `ORBIT_TEST_EXTERNAL_CLI` also check writer lock ownership and a disposable CLI. `isolated_packaged_desktop_lifecycle` is restricted to a signed-out Windows Sandbox guest. It requests a normal exit and checks that a thread link opens a new packaged window.
+- **Windows Desktop checks (3)**. The read-only `installed_agy_hub_preflight` needs Antigravity Desktop running without an independent CLI. It checks the local hub and uses an isolated task database for the busy-to-idle transition. The read-only `installed_codex_desktop_preflight` verifies an open packaged window. Optional environment variables `ORBIT_TEST_REQUIRE_WRITER` and `ORBIT_TEST_EXTERNAL_CLI` also check writer lock ownership and a disposable CLI. `isolated_packaged_desktop_lifecycle` is restricted to a signed-out Windows Sandbox guest. It requests a normal exit and checks that a thread link opens a new packaged window.
 - **Download tests (2):** `accounts::codex_install::isolated_install_login` (~393 MiB), `google::cli_install::isolated_download` (~320 MiB).
 - **Local CLI / fixture tests (3):** `accounts::codex_login::codex_login_url_without_browser`, `accounts::codex_quota::isolated_codex_quota`, `accounts::codex_resume::platform::native::isolated_resume_window` (run via `tests/codex-resume-ui.ps1` or `tests/codex-resume-smoke.py`).
 - **Live account / network tests (4):** `google::live_quota_read_only`, `google::live_unlabelled_quota`, `google::live_verified_tier`, `updates::tests::live_github_metadata`.

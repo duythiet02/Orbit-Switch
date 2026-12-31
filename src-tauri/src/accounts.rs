@@ -2047,12 +2047,56 @@ fn fallback_title(title: &str, path: &str, id: &str) -> String {
     id.chars().take(8).collect()
 }
 
+fn agy_summaries(home: &Path) -> R<Option<rusqlite::Connection>> {
+    open_ro_sqlite(&home.join(".gemini/antigravity/conversation_summaries.db"))
+}
+
+pub(crate) const AGY_TASKS_UNKNOWN: &str =
+    "Đã hoãn chuyển nhanh vì chưa xác minh được trạng thái tác vụ Antigravity. Orbit sẽ tự kiểm tra lại.";
+const AGY_TASKS_BUSY: &str =
+    "Đã hoãn chuyển nhanh vì Antigravity vẫn ghi nhận tác vụ đang chạy hoặc đang chờ. Orbit sẽ tự kiểm tra lại.";
+
+/// A Desktop hub outlives individual turns. Read only activity flags, including
+/// child agents and older conversations omitted from the resume picker.
+pub(crate) fn require_agy_idle_tasks(home: &Path) -> R<()> {
+    let conn = agy_summaries(home)
+        .map_err(|_| AGY_TASKS_UNKNOWN)?
+        .ok_or(AGY_TASKS_UNKNOWN)?;
+    let waiting = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversation_summaries')
+                           WHERE name = 'has_waiting_steps')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|_| AGY_TASKS_UNKNOWN)?;
+    let waiting_flag = if waiting { "has_waiting_steps" } else { "0" };
+    let sql = format!(
+        "SELECT status, not_fully_idle, killed, {waiting_flag}
+         FROM conversation_summaries WHERE killed IS NOT 1"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|_| AGY_TASKS_UNKNOWN)?;
+    let mut rows = stmt.query([]).map_err(|_| AGY_TASKS_UNKNOWN)?;
+    while let Some(row) = rows.next().map_err(|_| AGY_TASKS_UNKNOWN)? {
+        let status = row
+            .get_ref(0)
+            .map_err(|_| AGY_TASKS_UNKNOWN)?
+            .as_str()
+            .map_err(|_| AGY_TASKS_UNKNOWN)?;
+        let flag = |index: usize| row.get::<_, i64>(index).map_err(|_| AGY_TASKS_UNKNOWN);
+        match (status, flag(1)?, flag(2)?, flag(3)?) {
+            ("CASCADE_RUN_STATUS_IDLE", 0, 0, 0) => {}
+            ("CASCADE_RUN_STATUS_RUNNING", ..) | (_, 1, _, _) | (_, _, _, 1) => {
+                return Err(AGY_TASKS_BUSY.into());
+            }
+            _ => return Err(AGY_TASKS_UNKNOWN.into()),
+        }
+    }
+    Ok(())
+}
+
 fn scan_agy_candidates(home: &Path) -> R<Vec<ResumeCandidate>> {
-    let db_path = home
-        .join(".gemini")
-        .join("antigravity")
-        .join("conversation_summaries.db");
-    let Some(conn) = open_ro_sqlite(&db_path)? else {
+    let Some(conn) = agy_summaries(home)? else {
         return Ok(Vec::new());
     };
     let mut stmt = conn

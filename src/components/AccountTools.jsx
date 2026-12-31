@@ -99,7 +99,7 @@ export default function AccountTools({
             checked={!!options.hotSwitch}
             onChange={(e) => change("hotSwitch", e.target.checked)}
           />
-          {tr("Chỉ chuyển phiên CLI khi Antigravity không có tiến trình xử lý tác vụ.")}
+          {tr("Cho phép chuyển phiên CLI khi Antigravity đang mở nhưng không có tác vụ đang chạy hoặc đang chờ.")}
         </label>
         <select
           aria-label={tr("Nhóm hạn mức")}
