@@ -911,5 +911,8 @@
   "Đã lưu phiên mới. Orbit sẽ thử đồng bộ lại khi đọc danh sách tài khoản.": "New session saved. Orbit will retry syncing when the account list refreshes.",
   "Chỉ chuyển phiên CLI khi Antigravity không có tiến trình xử lý tác vụ.": "Switch the CLI session only when Antigravity has no active workers.",
   "Dấu lưu cũ chưa xác định được lượt gửi. Kiểm tra cuộc trò chuyện rồi chọn tiếp tục thủ công.": "An older record could not confirm delivery. Check the conversation before resuming manually.",
+  "Đang chờ task, hàng đợi hoặc CLI Codex khác hoàn tất. Phiên hiện tại được giữ nguyên.": "Waiting for another Codex task, queue or CLI to finish. Your current session is unchanged.",
+  "Chưa xác minh được Codex Desktop đang giữ cuộc trò chuyện. Orbit sẽ kiểm tra lại.": "Orbit is waiting to verify the Codex Desktop window that owns this conversation.",
+  "Chưa xác minh được tài khoản Codex hiện tại. Kiểm tra đăng nhập trong Desktop.": "Orbit cannot verify the current Codex account. Check your sign-in in Desktop.",
   "Lịch sử Codex đang bận. Orbit sẽ thử lại.": "Codex history is busy. Orbit will retry."
 }

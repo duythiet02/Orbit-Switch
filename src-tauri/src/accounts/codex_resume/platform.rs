@@ -30,7 +30,7 @@ pub(crate) fn held(home: &Path, id: &str) -> R<bool> {
     }
 }
 
-// Restart Manager is used for discovery only. No shutdown or termination calls.
+// This discovery session only looks up the writer and is never reused for closing.
 pub(super) fn writer(home: &Path, id: &str) -> R<u32> {
     let wide: Vec<u16> = writer_lock(home, id)?
         .as_os_str()
@@ -118,34 +118,24 @@ pub(super) struct Desktop {
     pub root: u32,
     pub exe: PathBuf,
 }
-#[cfg(not(test))]
-mod native {
+mod inspection {
     use super::*;
     use std::collections::HashMap;
-    use std::ffi::c_void;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::{
-        Foundation::{
-            CloseHandle, GetLastError, ERROR_NO_MORE_FILES, HWND, INVALID_HANDLE_VALUE, LPARAM,
-            WAIT_OBJECT_0,
-        },
+        Foundation::{GetLastError, ERROR_NO_MORE_FILES, HWND, INVALID_HANDLE_VALUE, LPARAM},
         System::{
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
                 TH32CS_SNAPPROCESS,
             },
-            Threading::{
-                OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-                PROCESS_SYNCHRONIZE,
-            },
+            Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
         },
         UI::WindowsAndMessaging::{
             EnumWindows, GetWindow, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible,
-            PostMessageW, GWL_STYLE, GW_OWNER, WM_CLOSE, WS_DISABLED,
+            GWL_STYLE, GW_OWNER, WS_DISABLED,
         },
     };
-
-    const PACKAGE_FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
 
     fn snapshot_parents() -> R<HashMap<u32, (u32, String)>> {
         let mut map = HashMap::new();
@@ -243,7 +233,7 @@ mod native {
     }
 
     // Restrict closing to the package that owns the exact writer. Never target by image name alone.
-    fn inspect_sync(server: u32) -> R<(Desktop, isize)> {
+    pub(super) fn inspect_sync(server: u32) -> R<(Desktop, isize)> {
         let my_sid = desktop::process_session_id(std::process::id()).ok_or(DESKTOP)?;
         let tree = snapshot_parents()?;
         let &(parent_pid, ref server_name) = tree.get(&server).ok_or(DESKTOP)?;
@@ -252,7 +242,9 @@ mod native {
         }
         let server_h = open_query(server)?;
         let server_cmd = desktop::query_command_line(server_h.as_raw_handle()).ok_or(DESKTOP)?;
-        if desktop::codex_subcommand(&server_cmd) != Some("app-server") {
+        if desktop::process_session_id(server) != Some(my_sid)
+            || !desktop::is_codex_app_server(&server_cmd)
+        {
             return Err(DESKTOP.into());
         }
         let server_exe = desktop::query_image_path(server_h.as_raw_handle()).ok_or(DESKTOP)?;
@@ -275,7 +267,7 @@ mod native {
             return Err(DESKTOP.into());
         }
         let family = desktop::query_package_family_name(root_h.as_raw_handle()).ok_or(DESKTOP)?;
-        if !family.eq_ignore_ascii_case(PACKAGE_FAMILY) {
+        if !family.eq_ignore_ascii_case(desktop::CODEX_PACKAGE_FAMILY) {
             return Err(DESKTOP.into());
         }
 
@@ -303,7 +295,10 @@ mod native {
             root_start_ft = next_start_ft;
         }
         let final_cmd = desktop::query_command_line(root_h.as_raw_handle()).ok_or(DESKTOP)?;
-        if has_arg(&final_cmd, "--type=") {
+        if has_arg(&final_cmd, "--type=")
+            || desktop::query_package_family_name(root_h.as_raw_handle()).as_deref()
+                != Some(desktop::CODEX_PACKAGE_FAMILY)
+        {
             return Err(DESKTOP.into());
         }
         let local = folder("LOCALAPPDATA")?;
@@ -332,6 +327,106 @@ mod native {
         ))
     }
 
+    #[cfg(test)]
+    pub(super) fn candidates() -> Vec<(Desktop, isize)> {
+        let servers: Vec<_> = snapshot_parents()
+            .expect("process snapshot")
+            .into_iter()
+            .filter(|(_, (_, name))| name.eq_ignore_ascii_case("codex.exe"))
+            .filter_map(|(pid, _)| {
+                let handle = open_query(pid).ok()?;
+                let cmd = desktop::query_command_line(handle.as_raw_handle())?;
+                desktop::is_codex_app_server(&cmd).then_some(pid)
+            })
+            .collect();
+        servers
+            .into_iter()
+            .filter_map(|pid| inspect_sync(pid).ok())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn single_desktop() -> (Desktop, isize) {
+        let mut targets = candidates();
+        assert_eq!(
+            targets.len(),
+            1,
+            "Expected a single packaged Desktop writer candidate"
+        );
+        let (d, hwnd) = &targets[0];
+        assert_ne!(*hwnd, 0, "No visible, enabled Desktop window");
+        assert_ne!(d.root, d.server);
+        targets.remove(0)
+    }
+
+    #[test]
+    #[ignore = "Read-only inspection of a running packaged Codex Desktop with a visible window"]
+    fn installed_codex_desktop_preflight() {
+        let (d, _) = single_desktop();
+        let check = || desktop::check_codex_excluding(&[d.root], &[d.server], &d.exe);
+        check().expect("Unrelated Codex client or unrecognized Desktop helper");
+        if env::var_os("ORBIT_TEST_REQUIRE_WRITER").is_some() {
+            // Query only lock ownership. Never open the user's auth or conversation files.
+            let home = folder("USERPROFILE").unwrap().join(".codex");
+            let found = fs::read_dir(home.join("thread-writer-locks"))
+                .unwrap()
+                .flatten()
+                .any(|entry| {
+                    let name = entry.file_name();
+                    let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".lock")) else {
+                        return false;
+                    };
+                    history::valid(id) && writer(&home, id).ok() == Some(d.server)
+                });
+            assert!(found, "Restart Manager did not identify the Desktop writer");
+        }
+        if env::var_os("ORBIT_TEST_EXTERNAL_CLI").is_some() {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cli = std::process::Command::new(&d.exe);
+            cli.env_clear()
+                .env("SystemRoot", env::var_os("SystemRoot").unwrap());
+            for key in [
+                "USERPROFILE",
+                "HOME",
+                "CODEX_HOME",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "TEMP",
+                "TMP",
+            ] {
+                cli.env(key, tmp.path());
+            }
+            let mut child = cli
+                .current_dir(tmp.path())
+                .args(["-c", "analytics.enabled=false", "app-server"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("Isolated Codex CLI");
+            let blocked = check().is_err();
+            drop(child.stdin.take());
+            child.wait().unwrap();
+            assert!(blocked, "An independent CLI must block the close");
+            check().expect("The defer must clear when the separate CLI exits");
+        }
+    }
+}
+
+mod packaged {
+    use super::{inspection::inspect_sync, *};
+    use std::ffi::c_void;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME, WAIT_OBJECT_0},
+        System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE,
+        },
+        UI::WindowsAndMessaging::{
+            GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible, GWL_STYLE, WS_DISABLED,
+        },
+    };
+
     async fn inspect(server: u32) -> R<(Desktop, isize)> {
         tokio::task::spawn_blocking(move || inspect_sync(server))
             .await
@@ -341,6 +436,66 @@ mod native {
     pub(super) async fn identify(server: u32) -> R<Desktop> {
         inspect(server).await.map(|(desktop, _)| desktop)
     }
+    // A normal window close can leave Codex running in the tray. Register only
+    // the verified GUI process with its exact creation time, never its files,
+    // app-server, sibling processes or services. No force flag is allowed.
+    struct ExitRequest(u32);
+    impl Drop for ExitRequest {
+        fn drop(&mut self) {
+            unsafe {
+                RmEndSession(self.0);
+            }
+        }
+    }
+    impl ExitRequest {
+        fn prepare(pid: u32, created: u64) -> R<Self> {
+            let target = RM_UNIQUE_PROCESS {
+                dwProcessId: pid,
+                ProcessStartTime: FILETIME {
+                    dwLowDateTime: created as u32,
+                    dwHighDateTime: (created >> 32) as u32,
+                },
+            };
+            let mut handle = 0;
+            let mut key = [0u16; 33];
+            let mut entry = RM_PROCESS_INFO::default();
+            let (mut need, mut count, mut reason) = (0, 1, 0);
+            let session = desktop::process_session_id(std::process::id()).ok_or(CLOSE)?;
+            // SAFETY: all buffers and the exact process descriptor outlive these
+            // synchronous calls. A larger result fails closed with ERROR_MORE_DATA.
+            unsafe {
+                if RmStartSession(&mut handle, 0, key.as_mut_ptr()) != 0 {
+                    return Err(CLOSE.into());
+                }
+                let request = Self(handle);
+                if RmRegisterResources(handle, 0, std::ptr::null(), 1, &target, 0, std::ptr::null())
+                    != 0
+                    || RmGetList(handle, &mut need, &mut count, &mut entry, &mut reason) != 0
+                    || reason != 0
+                    || count != 1
+                    || entry.ApplicationType != RmMainWindow
+                    || entry.TSSessionId != session
+                    || entry.Process.dwProcessId != pid
+                    || entry.Process.ProcessStartTime.dwHighDateTime
+                        != target.ProcessStartTime.dwHighDateTime
+                    || entry.Process.ProcessStartTime.dwLowDateTime
+                        != target.ProcessStartTime.dwLowDateTime
+                {
+                    return Err(CLOSE.into());
+                }
+                Ok(request)
+            }
+        }
+        fn request(self) -> R<()> {
+            // SAFETY: the session contains exactly one process. Flags are zero
+            // so the operating system must honor a refusal to exit.
+            if unsafe { RmShutdown(self.0, 0, None) } != 0 {
+                return Err(CLOSE.into());
+            }
+            Ok(())
+        }
+    }
+
     pub(super) async fn close(d: &Desktop, check: impl FnOnce() -> R<()>) -> R<()> {
         let mut handles = Vec::new();
         struct Guard(isize);
@@ -352,7 +507,13 @@ mod native {
             }
         }
         for pid in [d.root, d.server] {
-            let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            let h = unsafe {
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
             if h.is_null() {
                 return Err(DESKTOP.into());
             }
@@ -362,6 +523,11 @@ mod native {
         if &verified != d || hwnd == 0 {
             return Err(CLOSE.into());
         }
+        let start = desktop::query_creation_time(handles[0].0 as _).ok_or(CLOSE)?;
+        let root = d.root;
+        let request = tokio::task::spawn_blocking(move || ExitRequest::prepare(root, start))
+            .await
+            .map_err(|_| CLOSE)??;
         check()?;
         let mut pid = 0u32;
         // Ask only this package's still-enabled main window to close normally.
@@ -371,11 +537,17 @@ mod native {
             if GetWindowThreadProcessId(window, &mut pid) == 0
                 || pid != d.root
                 || GetWindowLongW(window, GWL_STYLE) as u32 & WS_DISABLED != 0
-                || PostMessageW(window, WM_CLOSE, 0, 0) == 0
+                || IsWindowVisible(window) == 0
+                || handles.iter().any(|h| {
+                    WaitForSingleObject(h.0 as _, 0) != windows_sys::Win32::Foundation::WAIT_TIMEOUT
+                })
             {
                 return Err(CLOSE.into());
             }
         }
+        tokio::task::spawn_blocking(move || request.request())
+            .await
+            .map_err(|_| CLOSE)??;
         for _ in 0..80 {
             if handles
                 .iter()
@@ -387,6 +559,18 @@ mod native {
         }
         Err(CLOSE.into())
     }
+    pub(in super::super) async fn wait_for_idle() -> bool {
+        for attempt in 0..16 {
+            if desktop::check("codex").await.is_ok() {
+                return true;
+            }
+            if attempt < 15 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+        false
+    }
+
     pub(super) fn open(id: &str) -> R<()> {
         use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
         if !history::valid(id) {
@@ -411,7 +595,63 @@ mod native {
         }
         Ok(())
     }
+    #[tokio::test]
+    #[ignore = "Only for the dedicated signed-out Windows Sandbox lifecycle test"]
+    async fn isolated_packaged_desktop_lifecycle() {
+        assert_eq!(env::var("USERNAME").as_deref(), Ok("WDAGUtilityAccount"));
+        assert_eq!(
+            folder("USERPROFILE").unwrap(),
+            Path::new(r"C:\Users\WDAGUtilityAccount")
+        );
+        assert!(Path::new(r"C:\OrbitQA\status.txt").is_file());
+        assert!(Path::new(r"C:\OrbitInput\CodexInstaller.exe").is_file());
+        let home = folder("USERPROFILE").unwrap().join(".codex");
+        let signed_out = || {
+            assert!(!home.join("auth.json").try_exists().unwrap());
+            assert!(env::var_os("CODEX_HOME").is_none());
+            assert!(env::var_os("OPENAI_API_KEY").is_none());
+            assert!(
+                !home.join("thread-writer-locks").exists()
+                    || fs::read_dir(home.join("thread-writer-locks"))
+                        .unwrap()
+                        .next()
+                        .is_none()
+            );
+        };
+        signed_out();
+        let candidate = inspection::single_desktop().0;
+        assert_eq!(identify(candidate.server).await.unwrap(), candidate);
+        let canceled = close(&candidate, || Err(USER_CANCELED.to_owned())).await;
+        assert_eq!(canceled.unwrap_err(), USER_CANCELED);
+        assert_eq!(inspection::single_desktop().0, candidate);
+        println!("Cancel preserved the original Desktop and writer");
+        close(&candidate, || {
+            signed_out();
+            desktop::check_codex_excluding(&[candidate.root], &[candidate.server], &candidate.exe)
+        })
+        .await
+        .expect("Desktop did not exit normally");
+        println!("Desktop and writer exited");
+        // Use the same post-exit gate as recovery before checking URI activation.
+        assert!(wait_for_idle().await, "A Codex helper was still active");
+        open("11111111-1111-4111-8111-111111111111").unwrap();
+        for _ in 0..45 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Some((d, hwnd)) = inspection::candidates().first() {
+                if *hwnd != 0 && d.root != candidate.root && d.server != candidate.server {
+                    signed_out();
+                    println!("Reopened a new verified Desktop via the thread URI");
+                    return;
+                }
+            }
+        }
+        panic!("No new packaged Desktop window");
+    }
 }
+#[cfg(not(test))]
+use packaged as native;
+#[cfg(not(test))]
+pub(super) use packaged::wait_for_idle;
 #[cfg(test)]
 #[path = "test_desktop.rs"]
 mod native;

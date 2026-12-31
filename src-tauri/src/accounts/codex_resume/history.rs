@@ -66,6 +66,7 @@ pub(super) fn choices(
             .prepare(
                 "SELECT id,substr(coalesce(nullif(name,''),title,''),1,90),creator_account_id,creator_user_id
  FROM threads WHERE id=?1 AND archived=0 AND model_provider=?2 AND history_mode='paginated'
+ AND creator_account_id IS NOT NULL AND creator_user_id IS NOT NULL
  AND source IN ('vscode','appServer','cli')",
             )
             .map_err(|_| HISTORY)?;
@@ -372,6 +373,15 @@ mod tests {
             )
             .unwrap();
         }
+        // A partially initialized, unrelated thread must neither abort the scan nor become eligible.
+        let incomplete = "00000000-0000-4000-8000-000000000001";
+        sdb.execute(
+            "UPDATE threads SET creator_user_id=NULL WHERE id=?1",
+            [incomplete],
+        )
+        .unwrap();
+        let incomplete_lock = fs::File::create(locks.join(format!("{incomplete}.lock"))).unwrap();
+        fs2::FileExt::lock_exclusive(&incomplete_lock).unwrap();
         // Thread created by Account A, resumed on Account B
         sdb.execute(
             "INSERT INTO threads VALUES (?1, 'res', 'res', 0, 'ws-a', 'u-a', ?2, 'paginated', 'vscode', ?3)",
@@ -399,6 +409,7 @@ mod tests {
         };
         let found_a = choices(home, &acct_a, &std::collections::HashSet::new()).unwrap();
         assert!(found_a.iter().any(|c| c.id == old_tid));
+        assert!(!found_a.iter().any(|c| c.id == incomplete));
 
         let acct_b = Identity {
             workspace: "ws-b".into(),

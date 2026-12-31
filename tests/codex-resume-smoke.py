@@ -3,7 +3,7 @@
 Usage:
     python tests/codex-resume-smoke.py <codex.exe> <orbit-test-binary> [scenario]
 
-Scenarios: normal (default), --monitor, depleted, refused, queued, duplicate
+Scenarios: normal (default), --monitor, depleted, refused, queued, duplicate, auto-chain
 """
 import base64
 import datetime
@@ -29,9 +29,12 @@ exe = sys.argv[1]
 binary = sys.argv[2]
 scenario_raw = sys.argv[3] if len(sys.argv) > 3 else 'normal'
 scenario = scenario_raw.lstrip('-')
-if scenario not in ('normal', 'monitor', 'depleted', 'refused', 'queued', 'duplicate'):
+if scenario not in ('normal', 'monitor', 'depleted', 'refused', 'queued', 'duplicate', 'auto-chain'):
     sys.exit(f"Invalid scenario: {scenario_raw}")
 monitor = scenario == 'monitor'
+auto_chain = scenario == 'auto-chain'
+accounts = 'ABC' if auto_chain else 'AB'
+account_ids = ['orbit-' + name for name in accounts]
 
 tmp = tempfile.TemporaryDirectory(dir=os.environ['TEMP'], prefix='orbit-resume-', ignore_cleanup_errors=True)
 srv = None
@@ -103,9 +106,9 @@ try:
                             'structure': 'personal',
                         },
                         'entitlement': {'subscription_plan': 'chatgptplus'},
-                    } for x in 'AB'
+                    } for x in accounts
                 },
-                'account_ordering': ['orbit-A', 'orbit-B'],
+                'account_ordering': account_ids,
             }).encode())
 
         def do_POST(self):
@@ -114,7 +117,7 @@ try:
                 self.send_error(404)
                 return
             acct = self.headers.get('chatgpt-account-id')
-            if acct not in ('orbit-A', 'orbit-B'):
+            if acct not in account_ids:
                 self.send_error(403)
                 return
             requests.append(acct)
@@ -123,8 +126,10 @@ try:
                     if (base / 'armed').exists():
                         break
                     time.sleep(0.25)
-            if b'Continue the original task' in data and acct == 'orbit-B':
+            continuation = b'Continue the original task' in data
+            if continuation:
                 context_seen.append(b'orbit-seed' in data)
+            if continuation and acct == account_ids[-1]:
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/event-stream')
                 self.end_headers()
@@ -214,6 +219,9 @@ try:
     def who(rpc):
         return (rpc('account/read', {'refreshToken': False}).get('account') or {}).get('email')
 
+    if auto_chain:
+        localacct('C')
+        (home / 'auth.json').rename(base / 'backupC.json')
     localacct('B')
     (home / 'auth.json').rename(base / 'backup.json')
     localacct('A')
@@ -260,7 +268,7 @@ try:
             print('turn', msg['params']['turn']['status'])
             break
     assert msg['params']['turn']['status'] == 'failed'
-    if scenario == 'queued':
+    if scenario == 'queued' or auto_chain:
         idle = start()
         queued_id = idle('thread/start', {
             'ephemeral': False, 'modelProvider': 'localtest', 'model': 'gpt-5',
@@ -271,8 +279,10 @@ try:
             pass
         ps[-1].stdin.close()
         assert ps[-1].wait(8) == 0
-        a('thread/queue/add', {'threadId': queued_id, 'clientUserMessageId': str(uuid.uuid4()), 'input': [{'type': 'text', 'text': 'pending'}]})
+        queued = a('thread/queue/add', {'threadId': queued_id, 'clientUserMessageId': str(uuid.uuid4()), 'input': [{'type': 'text', 'text': 'pending'}]})
         assert a('thread/queue/list', {'threadId': queued_id})['data']
+        requests_before_switch = requests.copy()
+        assert requests_before_switch == ['orbit-A', 'orbit-A']
     if scenario == 'duplicate':
         seen = base / 'OrbitDirect/codex-resume'
         seen.mkdir(parents=True)
@@ -293,37 +303,66 @@ try:
 
     def wait_file(name):
         for _ in range(300):
-            if (base / name).exists():
-                return (base / name).read_text()
+            path = base / name
+            if path.exists():
+                value = path.read_text()
+                if value:
+                    return value
             assert ui.poll() is None, 'UI exited early'
             time.sleep(0.2)
         raise TimeoutError(name)
 
-    assert wait_file('close') == str(ps[0].pid)
-    ps[0].stdin.close()
-    assert ps[0].wait(8) == 0
-    (base / 'closed').touch()
-    assert wait_file('open') == tid
-    b = start()
-    assert who(b) == 'B@example.invalid'
-    (base / 'writer').write_text(str(ps[1].pid))
-    t2 = b('thread/resume', {'threadId': tid, 'modelProvider': 'localtest', 'approvalPolicy': 'never', 'sandbox': 'read-only'})
-    assert t2['thread']['id'] == tid
+    if auto_chain:
+        assert wait_file('waiting') == 'busy'
+        assert not (base / 'close').exists() and who(a) == 'A@example.invalid'
+        assert not usage_requests and requests == requests_before_switch
+        a('thread/queue/delete', {
+            'threadId': queued_id, 'queuedSubmissionId': queued['queuedSubmission']['id'],
+        })
+        assert not a('thread/queue/list', {'threadId': queued_id})['data']
+        print('PASS: waited for unrelated queue to clear', flush=True)
+
+    writer = ps[0]
+    for name in accounts[1:]:
+        assert wait_file('close') == str(writer.pid)
+        (base / 'close').unlink()
+        writer.stdin.close()
+        assert writer.wait(25) == 0
+        (base / 'closed').touch()
+        assert wait_file('open') == tid
+        (base / 'open').unlink()
+        (base / 'closed').unlink()
+        b = start()
+        assert who(b) == name + '@example.invalid'
+        writer = ps[-1]
+        (base / 'writer').write_text(str(writer.pid))
+        t2 = b('thread/resume', {'threadId': tid, 'modelProvider': 'localtest', 'approvalPolicy': 'never', 'sandbox': 'read-only'})
+        assert t2['thread']['id'] == tid
+        print('Same thread, account', name, flush=True)
     assert ui.wait(100) == 0
     time.sleep(2)
     turns = b('thread/read', {'threadId': tid, 'includeTurns': True})['thread']['turns']
-    print('Same thread, account B, statuses:', [v['status'] for v in turns])
-    assert [v['status'] for v in turns] == ['failed', 'completed']
+    print('Turn statuses:', [v['status'] for v in turns])
+    assert [v['status'] for v in turns] == ['failed'] * (len(accounts) - 1) + ['completed']
     assert not b('thread/queue/list', {'threadId': tid})['data']
-    assert usage_requests == [14]
-    assert context_seen == [True]
-    assert requests == ['orbit-A', 'orbit-B']
-    assert len(list((base / 'OrbitDirect/codex-resume').iterdir())) == 1
-    print('PASS: exactly one continuation')
+    assert context_seen == [True] * (len(accounts) - 1)
+    receipts = list((base / 'OrbitDirect/codex-resume').iterdir())
+    if auto_chain:
+        assert requests == requests_before_switch + ['orbit-B', 'orbit-C']
+        assert usage_requests and all(v == 14 for v in usage_requests)
+        states = [json.loads(p.read_text()) for p in receipts if len(p.name) == 64]
+        assert len(states) == 2 and all(v['state'] == 'committed' for v in states)
+        print('PASS: automatic A -> B -> C on original thread, no duplicate turns')
+    else:
+        assert usage_requests == [14]
+        assert requests == ['orbit-A', 'orbit-B']
+        assert len(receipts) == 1
+        print('PASS: exactly one continuation')
 finally:
     if ui and ui.poll() is None:
+        (base / 'abort').touch()
         try:
-            ui.wait(15)
+            ui.wait(30)
         except sp.TimeoutExpired:
             try:
                 ui.terminate()

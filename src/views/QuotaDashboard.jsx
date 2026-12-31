@@ -168,9 +168,13 @@ export default function QuotaDashboard({
                         ? tr("Đang chuyển")
                         : codexResume.state.phase === "countdown"
                           ? tr("Đếm ngược")
-                          : codexResume.state.next_retry_at
+                          : codexResume.state.wait_reason === "quota_exhausted"
                             ? tr("Đang chờ quota")
-                            : tr("Đang theo dõi")}
+                            : ["client_busy", "history_busy", "lock_busy"].includes(codexResume.state.wait_reason)
+                              ? tr("Đang xử lý khác · đợi thử lại")
+                              : codexResume.state.wait_reason
+                                ? tr("Cần kiểm tra")
+                                : tr("Đang theo dõi")}
                     </span>
                   )}
                 {app === "codex" && codexResume?.error && (

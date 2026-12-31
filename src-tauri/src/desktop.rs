@@ -232,6 +232,8 @@ pub(crate) fn process_session_id(pid: u32) -> Option<u32> {
     }
 }
 
+pub(crate) const CODEX_PACKAGE_FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
+
 pub(crate) fn query_package_family_name(handle: *mut c_void) -> Option<String> {
     type FnGetPackageFamilyName = unsafe extern "system" fn(*mut c_void, *mut u32, *mut u16) -> u32;
     // SAFETY: GetPackageFamilyName lives in kernel32.dll on Windows 8+.
@@ -722,49 +724,165 @@ pub(crate) fn is_pid_alive_with_start(pid: u32, expected_start_ms: u64) -> bool 
     }
 }
 
-/// Only a direct, verified helper command is eligible. An argument, prompt or path
-/// containing a matching word is never a command.
-pub(crate) fn codex_subcommand(cmd: &str) -> Option<&str> {
+fn windows_arguments(cmd: &str) -> Option<Vec<String>> {
+    use windows_sys::Win32::{Foundation::LocalFree, UI::Shell::CommandLineToArgvW};
     let cmd = cmd.trim_start();
-    let args = if let Some(quoted) = cmd.strip_prefix('"') {
-        let (_, rest) = quoted.split_once('"')?;
-        if !rest.starts_with(char::is_whitespace) {
+    if cmd.is_empty() || cmd.contains('\0') {
+        return None;
+    }
+    let wide: Vec<_> = cmd.encode_utf16().chain(Some(0)).collect();
+    let mut count = 0;
+    // SAFETY: Windows returns a single allocation containing count terminated strings.
+    // Copy each argument before releasing that allocation.
+    unsafe {
+        let raw = CommandLineToArgvW(wide.as_ptr(), &mut count);
+        if raw.is_null() {
             return None;
         }
-        rest
-    } else {
-        cmd.split_once(char::is_whitespace)?.1
+        let args = (0..count)
+            .map(|i| {
+                let arg = *raw.add(i as usize);
+                let mut len = 0;
+                while *arg.add(len) != 0 {
+                    len += 1;
+                }
+                String::from_utf16(std::slice::from_raw_parts(arg, len)).ok()
+            })
+            .collect();
+        LocalFree(raw.cast());
+        args
+    }
+}
+
+// Desktop may set configuration and feature flags before the command. Never
+// search prompt text or config values for a name that looks like a server.
+fn codex_command(args: &[String]) -> Option<(&str, &[String])> {
+    let mut rest = args.get(1..)?;
+    loop {
+        let (arg, tail) = rest.split_first()?;
+        let (key, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        let config = match key {
+            "-c" | "--config" => true,
+            "--enable" | "--disable" => false,
+            _ if arg.starts_with('-') || arg.is_empty() => return None,
+            _ => return Some((arg, tail)),
+        };
+        let value = match inline {
+            Some(value) => {
+                rest = tail;
+                value
+            }
+            None => {
+                let (value, next) = tail.split_first()?;
+                rest = next;
+                value
+            }
+        };
+        if value.is_empty()
+            || value.starts_with('-')
+            || (config
+                && !value
+                    .split_once('=')
+                    .is_some_and(|(name, _)| !name.trim().is_empty()))
+        {
+            return None;
+        }
+    }
+}
+
+pub(crate) fn is_codex_app_server(cmd: &str) -> bool {
+    windows_arguments(cmd)
+        .is_some_and(|args| matches!(codex_command(&args), Some(("app-server", _))))
+}
+
+fn is_codex_desktop_helper(cmd: &str) -> bool {
+    let Some(args) = windows_arguments(cmd) else {
+        return false;
     };
-    let word = args.split_whitespace().next()?;
-    Some(
-        word.strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(word),
-    )
+    let options = match codex_command(&args) {
+        Some(("app-server" | "mcp-server", _)) => return true,
+        Some(("exec-server", options)) => options,
+        _ => return false,
+    };
+    let mut seen = HashSet::new();
+    let mut rest = options;
+    while let Some((arg, tail)) = rest.split_first() {
+        let (key, value) = if let Some(pair) = arg.split_once('=') {
+            rest = tail;
+            pair
+        } else if let Some((value, next)) = tail.split_first() {
+            rest = next;
+            (arg.as_str(), value.as_str())
+        } else {
+            return false;
+        };
+        if value.is_empty() || value.starts_with('-') || !seen.insert(key) {
+            return false;
+        }
+        match key {
+            "--remote" | "--environment-id" => {}
+            "--concurrent-requests" if value.parse::<u32>().is_ok_and(|n| n > 0) => {}
+            _ => return false,
+        }
+    }
+    seen.contains("--remote") && seen.contains("--environment-id")
 }
 
 #[test]
 fn codex_commands_do_not_match_prompt_text() {
-    assert_eq!(
-        codex_subcommand(r#""C:\Program Files\Codex.exe" app-server --flag"#),
-        Some("app-server")
-    );
-    assert_eq!(codex_subcommand("codex.exe exec app-server"), Some("exec"));
-    assert_eq!(codex_subcommand(r#""C:\app-server\codex.exe" "#), None);
-    assert_ne!(
-        codex_subcommand("codex.exe app-server-other"),
-        Some("app-server")
-    );
+    assert!(is_codex_app_server(
+        r#""C:\Program Files\Codex.exe" app-server --flag"#
+    ));
+    for cmd in [
+        "codex.exe exec app-server",
+        r#""C:\app-server\codex.exe" "#,
+        "codex.exe app-server-other",
+        "codex.exe -c app-server",
+        "codex.exe --config x=app-server exec invalid",
+        "codex.exe --unknown app-server",
+        "codex.exe -- app-server",
+        "codex.exe --enable app-server",
+        r#"codex.exe -c "foo=some text app-server" exec other"#,
+        "codex.exe --config=key=value -c --enable app-server",
+        "codex.exe exec-server",
+        "codex.exe exec-server --remote x",
+        "codex.exe exec-server --remote x --environment-id y --remote z",
+        "codex.exe exec-server --environment-id x --remote --enable",
+        "codex.exe exec-server --environment-id x --remote y exec app-server",
+    ] {
+        assert!(
+            !is_codex_app_server(cmd) && !is_codex_desktop_helper(cmd),
+            "{cmd}"
+        );
+    }
+}
+
+#[test]
+fn codex_desktop_global_options_and_remote_helper() {
+    assert!(is_codex_app_server(
+        r#""C:\Program Files\Codex.exe" -c "cwd=\"C:\Some Folder\"" app-server --analytics-default-enabled"#
+    ));
+    assert!(is_codex_app_server(
+        "codex.exe --config=key=true --enable feature --disable=other app-server"
+    ));
+    assert!(is_codex_desktop_helper("codex.exe -c x=1 --enable f -c y=2 exec-server --concurrent-requests 24 --remote local --environment-id workspace"));
+    assert!(is_codex_desktop_helper(
+        "codex.exe exec-server --remote=local --environment-id=workspace"
+    ));
+    assert!(!is_codex_app_server(
+        "codex.exe exec-server --remote=local --environment-id=workspace"
+    ));
+    assert!(is_codex_desktop_helper("codex.exe -c x=1 mcp-server"));
 }
 
 /// Check for any Codex desktop or CLI process outside the allowed target Desktop process tree.
-#[cfg(not(test))]
 pub(crate) fn check_codex_excluding(
     allowed_roots: &[u32],
     allowed_pids: &[u32],
     server_exe: &Path,
 ) -> R<()> {
-    use std::collections::{HashMap, HashSet};
     use windows_sys::Win32::{
         Foundation::{GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
         System::{
@@ -804,62 +922,40 @@ pub(crate) fn check_codex_excluding(
             }
         }
     }
-    let is_shell_exe = |name: &str| {
-        [
-            "cmd.exe",
-            "powershell.exe",
-            "pwsh.exe",
-            "bash.exe",
-            "sh.exe",
-            "wsl.exe",
-            "wt.exe",
-            "conhost.exe",
-            "mintty.exe",
-            "alacritty.exe",
-            "wezterm-gui.exe",
-        ]
-        .iter()
-        .any(|s| name.eq_ignore_ascii_case(s))
+    let query = |pid| {
+        // SAFETY: only non-null handles are owned, and dropped after the comparison.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            (!handle.is_null()).then(|| OwnedHandle::from_raw_handle(handle))
+        }
     };
-    let roots_set: HashSet<u32> = allowed_roots.iter().copied().collect();
-    let allowed: HashSet<u32> = allowed_roots
-        .iter()
-        .chain(allowed_pids.iter())
-        .copied()
-        .collect();
-    let name_by_pid: HashMap<u32, &str> = rows
-        .iter()
-        .map(|(pid, _, name)| (*pid, name.as_str()))
-        .collect();
-    let parent_by_pid: HashMap<u32, u32> =
-        rows.iter().map(|(pid, ppid, _)| (*pid, *ppid)).collect();
-    for (pid, _ppid, name) in &rows {
+    for (pid, ppid, name) in &rows {
         let pid = *pid;
-        if is_owned_probe(pid) || allowed.contains(&pid) {
+        if is_owned_probe(pid) || allowed_roots.contains(&pid) || allowed_pids.contains(&pid) {
             continue;
         }
         if native("codex", name) {
-            // Never blindly trust child process trees: allow only direct non-shell app-server/mcp-server
-            // helpers spawned directly by a verified Desktop root PID (BUG-01).
-            let direct_desktop_helper = parent_by_pid.get(&pid).is_some_and(|p| {
-                roots_set.contains(p) && !name_by_pid.get(p).is_some_and(|n| is_shell_exe(n))
-            }) && unsafe {
-                let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                if proc.is_null() {
-                    false
-                } else {
-                    let owned = OwnedHandle::from_raw_handle(proc);
-                    query_image_path(owned.as_raw_handle()).as_deref() == Some(server_exe)
-                        && process_session_id(pid).is_some_and(|sid| Some(sid) == my_sid)
-                        && query_command_line(owned.as_raw_handle()).is_some_and(|cmd| {
-                            matches!(codex_subcommand(&cmd), Some("app-server" | "mcp-server"))
-                        })
-                }
-            };
-            if direct_desktop_helper {
-                continue;
+            // A terminal launched from Desktop may run another Codex task. Only
+            // accept a known direct helper of the verified, still-live package.
+            if !allowed_roots.contains(ppid)
+                || my_sid.is_none()
+                || process_session_id(pid) != my_sid
+                || process_session_id(*ppid) != my_sid
+            {
+                return Err(DEFERRED.into());
             }
-            return Err(DEFERRED.into());
+            let root = query(*ppid).ok_or(DEFERRED)?;
+            let child = query(pid).ok_or(DEFERRED)?;
+            let (root, child) = (root.as_raw_handle(), child.as_raw_handle());
+            if query_package_family_name(root).as_deref() != Some(CODEX_PACKAGE_FAMILY)
+                || query_creation_time(root).ok_or(DEFERRED)?
+                    > query_creation_time(child).ok_or(DEFERRED)?
+                || query_image_path(child).as_deref() != Some(server_exe)
+                || !query_command_line(child).is_some_and(|cmd| is_codex_desktop_helper(&cmd))
+            {
+                return Err(DEFERRED.into());
+            }
+            continue;
         }
         if ["node.exe", "bun.exe", "node64.exe", "deno.exe"]
             .iter()

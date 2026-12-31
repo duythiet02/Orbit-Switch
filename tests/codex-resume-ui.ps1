@@ -8,7 +8,7 @@
 )
 $ErrorActionPreference='Stop'
 $Case=$Case.Trim().TrimStart('-').ToLowerInvariant()
-if($Case -notin @('normal','monitor','depleted','refused','queued','duplicate')){throw "Invalid case: $Case"}
+if($Case -notin @('normal','monitor','depleted','refused','queued','duplicate','auto-chain')){throw "Invalid case: $Case"}
 if($Port -le 0 -or $Port -gt 65535){throw "Invalid ORBIT_TEST_PORT: $Port"}
 if(!(Test-Path -LiteralPath (Join-Path $Base 'fixture')) -or (Split-Path $Base -Leaf) -notlike 'orbit-resume-*'){throw 'Missing isolated root'}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Security
@@ -34,7 +34,11 @@ class QuotaStub {
 }
 '@
 Copy-Item -LiteralPath (Join-Path $bin 'codex.exe') -Destination (Join-Path $Base 'agy\bin\agy.exe')
-$book=@{apps=@{codex=@(@{id='b@example.invalid';label='b@example.invalid';files=@{'auth.json'=[IO.File]::ReadAllText((Join-Path $Base 'backup.json'))}})}} | ConvertTo-Json -Depth 10 -Compress
+$book=@{apps=@{codex=@(@{id='b@example.invalid';label='b@example.invalid';files=@{'auth.json'=[IO.File]::ReadAllText((Join-Path $Base 'backup.json'))}})}}
+if($Case -eq 'auto-chain'){
+ $book.apps.codex+=@{id='c@example.invalid';label='c@example.invalid';files=@{'auth.json'=[IO.File]::ReadAllText((Join-Path $Base 'backupC.json'))}}
+}
+$book=$book | ConvertTo-Json -Depth 10 -Compress
 $sealed=[Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($book),$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)
 [IO.File]::WriteAllBytes((Join-Path $store 'sessions.dat'),$sealed)
 $info=New-Object Diagnostics.ProcessStartInfo
@@ -57,6 +61,7 @@ function FindControl($pattern,$seconds=18){
  $timer=[Diagnostics.Stopwatch]::StartNew()
  $items=$null
  while($timer.Elapsed.TotalSeconds -lt $seconds){
+  if(Test-Path (Join-Path $Base 'abort')){throw 'Test driver aborted'}
   if($process.HasExited){throw 'Orbit stopped'}
   $process.Refresh()
   $hwnd=$process.MainWindowHandle
@@ -78,6 +83,15 @@ function FindControl($pattern,$seconds=18){
  }
  throw "Missing $pattern"
 }
+function ToggleAutoPool {
+  $toggle=FindControl '^Auto-switch accounts & continue agent$'
+  $p=$null
+  if($toggle.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$p)){
+   $p.Toggle()
+  }else{
+   $toggle.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+  }
+}
 function ClickControl($pattern){
  $e=FindControl $pattern
  $e.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
@@ -92,6 +106,17 @@ try{
  } catch {
   if($_.Exception.Message -notlike 'Missing *'){throw}
   ClickControl '^Codex$'
+ }
+ if($Case -eq 'auto-chain'){
+  ToggleAutoPool
+  [void](FindControl 'Waiting for another Codex task' 30)
+  [IO.File]::WriteAllText((Join-Path $Base 'waiting'),'busy')
+  [void](FindControl '^Switch now$' 45)
+  Write-Output 'Countdown active, no manual switch'
+  (FindControl '^Watching continuously .*Successful continuations 1.*c@example\.invalid' 95).Current.Name
+  Start-Sleep -Seconds 7
+  ToggleAutoPool
+  return
  }
  ClickControl '^Auto Resume$'
  ClickControl ('^'+$Button+'$')

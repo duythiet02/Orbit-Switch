@@ -491,11 +491,13 @@ export default function AppAccountsPanel({
       : codexWaiting
         ? codexWaitReason === "quota_read_error" ||
           codexWaitReason === "backup_auth_error" ||
-          codexWaitReason === "mixed_quota_and_errors"
+          codexWaitReason === "mixed_quota_and_errors" ||
+          codexWaitReason === "live_account" ||
+          codexWaitReason === "desktop_unverified"
           ? tr("Cần kiểm tra")
           : codexWaitReason === "no_backups"
             ? tr("Thiếu dự phòng")
-            : codexWaitReason === "lock_busy" || codexWaitReason === "history_busy"
+            : ["client_busy", "lock_busy", "history_busy"].includes(codexWaitReason)
               ? tr("Đang xử lý khác · đợi thử lại")
               : tr("Đang chờ quota")
         : codexAutoOn

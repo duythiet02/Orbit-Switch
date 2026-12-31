@@ -1,5 +1,5 @@
-//! A user arms a single local Codex thread and a specific fallback login.
-//! Monitoring expires with this Orbit process. Only the at-most-once receipt survives.
+//! Monitor selected or active local Codex threads and resume after confirmed quota failures.
+//! Only recovery chains and per-turn receipts persist across watcher restarts.
 use super::*;
 use std::sync::Mutex;
 use tokio::{
@@ -583,6 +583,7 @@ struct ThreadChain {
 
 #[derive(Clone)]
 struct PendingRecovery {
+    reason: &'static str,
     turn: String,
     from: Identity,
     retry_at: u64,
@@ -1254,6 +1255,19 @@ impl Plan {
             .min()
     }
 
+    fn pending_reason(&self) -> Option<&'static str> {
+        self.pending_recoveries
+            .values()
+            .min_by_key(|p| p.retry_at)
+            .map(|p| {
+                if p.transient_errors > 0 {
+                    "history_busy"
+                } else {
+                    p.reason
+                }
+            })
+    }
+
     fn record_block_backoff(&mut self, thread_id: &str, turn: &str, max_attempts: u32) -> bool {
         let key = (thread_id.to_owned(), turn.to_owned());
         let entry = self.blocked_turns.entry(key.clone()).or_insert((0, 0));
@@ -1291,21 +1305,24 @@ impl Plan {
                     return None;
                 }
                 s.next_retry_at = earliest_retry;
-                if self.pending_recoveries.is_empty() {
-                    s.wait_reason = None;
-                } else if self
-                    .pending_recoveries
-                    .values()
-                    .any(|p| p.transient_errors > 0)
-                {
-                    s.wait_reason = Some("history_busy".into());
-                }
+                s.wait_reason = self.pending_reason().map(str::to_owned);
                 match &result {
                     Ok(None)
                         if self.continuous || start.elapsed() < Duration::from_secs(8 * 3600) => {}
                     Ok(None) => {
                         s.phase = "expired".into();
                         return None;
+                    }
+                    Err(err) if self.continuous && matches!(err.as_str(), ACCOUNT | HISTORY) => {
+                        s.wait_reason = Some(
+                            if err == ACCOUNT {
+                                "live_account"
+                            } else {
+                                "history_busy"
+                            }
+                            .into(),
+                        );
+                        s.next_retry_at = Some(unix_secs().saturating_add(4));
                     }
                     Err(err) => {
                         s.phase = err.clone();
@@ -1446,6 +1463,41 @@ impl Plan {
                         sleep(Duration::from_secs(2)).await;
                         continue;
                     }
+                    Err(code)
+                        if self.continuous
+                            && matches!(code.as_str(), OTHER | DESKTOP | "defer_idle") =>
+                    {
+                        // No close was requested. Keep the exact turn pending until the
+                        // obstruction clears, without a countdown or a quota probe on each poll.
+                        let reason = if code == DESKTOP {
+                            "desktop_unverified"
+                        } else {
+                            "client_busy"
+                        };
+                        self.desktop = None;
+                        self.pending_recoveries.insert(
+                            thread_id,
+                            PendingRecovery {
+                                reason,
+                                turn,
+                                from: from_who,
+                                retry_at: unix_secs().saturating_add(15),
+                                transient_errors: 0,
+                            },
+                        );
+                        update_status(self.generation, |s| {
+                            s.phase = "watching".into();
+                            s.thread = "auto".into();
+                            s.target = "auto".into();
+                            s.target_label = None;
+                            s.countdown_id = None;
+                            s.countdown_until = None;
+                            s.next_retry_at = self.next_earliest_retry();
+                            s.wait_reason = self.pending_reason().map(str::to_owned);
+                        });
+                        sleep(Duration::from_secs(4)).await;
+                        continue;
+                    }
                     Err(code) if code == "defer_idle" => {
                         self.record_block_backoff(&thread_id, &turn, 5);
                         set_phase(self.generation, "watching");
@@ -1460,6 +1512,7 @@ impl Plan {
                         self.pending_recoveries.insert(
                             thread_id,
                             PendingRecovery {
+                                reason: "quota_exhausted",
                                 turn,
                                 from: from_who,
                                 retry_at,
@@ -1496,6 +1549,7 @@ impl Plan {
                         self.pending_recoveries.insert(
                             thread_id,
                             PendingRecovery {
+                                reason,
                                 turn,
                                 from: from_who,
                                 retry_at: unix_secs().saturating_add(60),
@@ -1524,6 +1578,11 @@ impl Plan {
                         self.pending_recoveries.insert(
                             thread_id.clone(),
                             PendingRecovery {
+                                reason: if history_busy {
+                                    "history_busy"
+                                } else {
+                                    "lock_busy"
+                                },
                                 turn,
                                 from: from_who,
                                 retry_at: unix_secs().saturating_add(10),
@@ -1562,7 +1621,7 @@ impl Plan {
                         if self.continuous
                             && matches!(
                                 code.as_str(),
-                                OTHER | "other_post_close" | CLOSE | DUPLICATE | CHANGED
+                                "other_post_close" | DUPLICATE | CHANGED
                             ) =>
                     {
                         if code == DUPLICATE {
@@ -1574,8 +1633,6 @@ impl Plan {
                                 return Some(err);
                             }
                             self.record_block_backoff(&thread_id, &turn, 1);
-                        } else if matches!(code.as_str(), OTHER | CLOSE) {
-                            self.record_block_backoff(&thread_id, &turn, 3);
                         } else if code == CHANGED {
                             self.desktop = None;
                         }
@@ -1647,9 +1704,7 @@ impl Plan {
     }
     fn trigger_any(&mut self) -> R<Option<(String, String, Identity, bool)>> {
         let cur = if self.continuous {
-            let Ok(id) = live(&self.home) else {
-                return Ok(None);
-            };
+            let id = live(&self.home).map_err(|_| ACCOUNT)?;
             if self.from.as_ref() != Some(&id) {
                 self.from = Some(id.clone());
                 self.desktop = None;
@@ -1724,11 +1779,7 @@ impl Plan {
             });
         }
         let resumed = self.resumed_threads_for(&cur);
-        let list = match history::choices(&self.home, &cur, &resumed) {
-            Ok(v) => v,
-            Err(_) if self.continuous => return Ok(None),
-            Err(e) => return Err(e),
-        };
+        let list = history::choices(&self.home, &cur, &resumed)?;
         for c in list {
             if !c.failed {
                 continue;
@@ -1798,6 +1849,16 @@ impl Plan {
             }
             None => platform::identify(platform::writer(&self.home, thread_id)?).await?,
         };
+        if self.continuous {
+            history::clear_to_exit(&self.home, thread_id, turn, allow_stale)?;
+            #[cfg(not(test))]
+            desktop::check_codex_excluding(
+                &[cur_desktop.root],
+                &[cur_desktop.server],
+                &cur_desktop.exe,
+            )
+            .map_err(|_| OTHER)?;
+        }
         let (card, auth, to_who) = if self.auto_pool {
             let excluded_identities = if self.continuous {
                 let (set, capped) = self.excluded_identities_for_turn(thread_id, root_turn_id);
@@ -1966,16 +2027,7 @@ impl Plan {
         .await?;
         #[cfg(not(test))]
         {
-            let mut idle = false;
-            for attempt in 0..16 {
-                if desktop::check("codex").await.is_ok() {
-                    idle = true;
-                    break;
-                }
-                if attempt < 15 {
-                    sleep(Duration::from_millis(250)).await;
-                }
-            }
+            let idle = platform::wait_for_idle().await;
             if !idle {
                 claim_guard.mark_failed_before_submit()?;
                 if platform::open(thread_id).is_err() {
@@ -2065,6 +2117,13 @@ impl Plan {
             Ok(())
         })();
         if let Err(e) = swap {
+            if e == OTHER {
+                claim_guard.mark_failed_before_submit()?;
+                if !platform::held(&self.home, thread_id).unwrap_or(true) {
+                    platform::open(thread_id)?;
+                }
+                return Err("other_post_close".into());
+            }
             if e != OPEN && e != "resumeOpenKeptNew" {
                 let actual = live(&self.home).ok();
                 let state = verify_post_close_state(actual.as_ref(), from, &to_who);
@@ -2167,7 +2226,11 @@ impl Plan {
             history::clear_to_exit(&self.home, thread_id, turn, allow_stale)
         })() {
             claim_guard.mark_failed_before_submit()?;
-            return Err(err);
+            return Err(if err == OTHER {
+                "other_post_close".into()
+            } else {
+                err
+            });
         }
         // `submit()` calls `claim_guard.mark_submitting()` ONLY immediately before `thread/queue/add` (BUG-28).
         let client = format!("orbit-resume-{}", uuid::Uuid::new_v4());
@@ -2186,7 +2249,11 @@ impl Plan {
             Ok(()) => {}
             Err(SubmitErr::BeforeSend(code)) => {
                 claim_guard.mark_failed_before_submit()?;
-                return Err(code);
+                return Err(if code == OTHER {
+                    "other_post_close".into()
+                } else {
+                    code
+                });
             }
             Err(SubmitErr::Uncertain(code)) => {
                 claim_guard.mark_ambiguous()?;
@@ -2729,6 +2796,7 @@ mod tests {
         pending.insert(
             "t-err".into(),
             PendingRecovery {
+                reason: "history_busy",
                 turn: "turn-1".into(),
                 from: a.clone(),
                 retry_at: 0,

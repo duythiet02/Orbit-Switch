@@ -36,6 +36,9 @@ export const messages = {
 };
 
 export const waitReasonMessages = {
+  client_busy: "Đang chờ task, hàng đợi hoặc CLI Codex khác hoàn tất. Phiên hiện tại được giữ nguyên.",
+  desktop_unverified: "Chưa xác minh được Codex Desktop đang giữ cuộc trò chuyện. Orbit sẽ kiểm tra lại.",
+  live_account: "Chưa xác minh được tài khoản Codex hiện tại. Kiểm tra đăng nhập trong Desktop.",
   history_busy: "Lịch sử Codex đang bận. Orbit sẽ thử lại.",
   quota_exhausted: "Tất cả tài khoản dự phòng đang hết hạn mức.",
   quota_read_error:

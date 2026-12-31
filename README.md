@@ -7,8 +7,8 @@
     <a href="https://github.com/duythiet02/Orbit-Switch/stargazers"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/stars.svg" height="32" alt="GitHub stars"></a>
     <a href="https://github.com/duythiet02/Orbit-Switch/forks"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/forks.svg" height="32" alt="GitHub forks"></a>
   </p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.10/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.10">v0.6.10 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.11/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.11">v0.6.11 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
   <p><a href="https://duythiet02.github.io/Orbit-Switch/">Website</a> · <a href="docs/images/tour.gif">Screenshot tour</a></p>
 </div>
 
@@ -18,13 +18,21 @@
 
 ## Get started
 
-1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.10/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
+1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.11/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
 2. Select an app in the sidebar. Use **Accounts** to manage sign-ins or **Add API** to configure a provider.
 3. Choose a compatible connection and select **Apply**. For automatic failover, start **Local Router** and add a fallback step.
 
 Orbit opens in English by default. Choose Vietnamese under **Settings & backup** to switch languages. Orbit remembers your choice.
 
-### New in v0.6.10 · Account recovery and safer switching
+### New in v0.6.11 · Codex Desktop recovery
+
+- **Desktop detection.** Orbit recognizes configuration flags before the app-server command and checks the execution helper against its parent process, executable and Windows session.
+- **Wait for other work.** Continuous monitoring keeps the failed turn pending while another task, queued message or independent CLI is active. Orbit shows the reason and checks the same turn again before starting the countdown.
+- **Continue the original conversation.** Enable **Auto-switch accounts & continue agent** in Codex accounts. When a supported local turn fails with a confirmed usage limit, Orbit checks the backup quota, requests a normal Desktop exit, then reopens the same thread. Orbit submits one continuation only after verifying the new writer. A refused exit stops the switch.
+
+The recovery test uses the real Codex app-server with simulated limits in a separate profile. Live quota exhaustion across two signed-in Desktop accounts has not been verified. A continuation starts a new turn in the original conversation. Review unfinished external actions before repeating them.
+
+### Account recovery and safer switching
 
 - **Session protection.** Codex checks workspace identity before replacing a saved session. Orbit retries pending credential updates when the account list refreshes. Google sign-in confirms the new snapshot before reporting it as saved.
 - **Local Router OAuth Account Pool.** Opt in to **Codex OAuth Pool** or **Gemini CLI OAuth Pool** (or add `oauth:codex` / `oauth:gemini_cli` / individual saved accounts to Combo steps). Requests routed through Local Router use single-flight token refresh, quota reserve filtering, structured 429 vs. rate-limit classification with server reset timestamps, **Cache-first** grace retries, **By API key** / **By session** affinity, adaptive-TTFT **Stream Peek** before committing SSE headers, streaming token usage tracking, and `/backend-api/codex/responses` + `/v1/responses/compact` + `/orbit/status` endpoints.
@@ -46,7 +54,7 @@ Continuing a conversation with a backup account shares its context with that acc
 
 **Antigravity setup** — Sign in to Antigravity with your linked Chrome profile. If Orbit cannot find the CLI, it downloads the Windows x64 binary directly from Google (about 320 MB), verifies its SHA-512 digest, and continues automatically. Switching to a saved session also triggers setup if needed.
 
-**Upgrading to v0.6.10** — On v0.6.6–v0.6.9, approve the update and Orbit will restart automatically. On v0.6.2–v0.6.5, click the version in the sidebar, select **Update Orbit**, then close and reopen Orbit manually. On v0.6.1 or earlier, download the executable above. Orbit checks GitHub at startup and every six hours, waits for your approval and verifies the SHA-256 digest before installing. Optional Authenticode signature enforcement can be enabled at build time with `ORBIT_REQUIRE_SIGNED_UPDATES=1`.
+**Upgrading to v0.6.11** — On v0.6.6–v0.6.10, approve the update and Orbit will restart automatically. On v0.6.2–v0.6.5, click the version in the sidebar, select **Update Orbit**, then close and reopen Orbit manually. On v0.6.1 or earlier, download the executable above. Orbit checks GitHub at startup and every six hours, waits for your approval and verifies the SHA-256 digest before installing. Optional Authenticode signature enforcement can be enabled at build time with `ORBIT_REQUIRE_SIGNED_UPDATES=1`.
 
 <details>
 <summary>Verify the unsigned Windows executable</summary>
@@ -59,7 +67,7 @@ Run this command in PowerShell from the download folder and compare the result w
 (Get-FileHash .\Orbit.exe -Algorithm SHA256).Hash
 ```
 
-`FCFEC3B0A262BDFFE5A7E09678C48096B120DF715C17D9024FA4D914340B166A`
+`32339C2E2F8F87BB76B151376A6C334CE834BE0AC0B5AB19B5ADCC36A3027527`
 
 </details>
 
@@ -141,12 +149,14 @@ Use <code>package.ps1 -Stage</code> to package into <code>src-tauri/target/packa
 
 The Tauri build remaps local Rust source paths to `/build`. Running `cargo build` directly bypasses that configuration. The packaging script checks for local paths before replacing the executable.
 
-There are nine ignored Rust tests grouped by prerequisite:
+There are eleven opt-in Rust tests. Select a test by name after checking its prerequisites.
+
+- **Windows Desktop checks (2)**. The read-only `installed_codex_desktop_preflight` verifies an open packaged window. Optional environment variables `ORBIT_TEST_REQUIRE_WRITER` and `ORBIT_TEST_EXTERNAL_CLI` also check writer lock ownership and a disposable CLI. `isolated_packaged_desktop_lifecycle` is restricted to a signed-out Windows Sandbox guest. It requests a normal exit and checks that a thread link opens a new packaged window.
 - **Download tests (2):** `accounts::codex_install::isolated_install_login` (~393 MiB), `google::cli_install::isolated_download` (~320 MiB).
 - **Local CLI / fixture tests (3):** `accounts::codex_login::codex_login_url_without_browser`, `accounts::codex_quota::isolated_codex_quota`, `accounts::codex_resume::platform::native::isolated_resume_window` (run via `tests/codex-resume-ui.ps1` or `tests/codex-resume-smoke.py`).
 - **Live account / network tests (4):** `google::live_quota_read_only`, `google::live_unlabelled_quota`, `google::live_verified_tier`, `updates::tests::live_github_metadata`.
 
-Select only the tests whose prerequisites you have. Some use your active account. The full command is `cargo test --manifest-path src-tauri/Cargo.toml --locked -- --ignored --test-threads=1` (or pass a specific test name filter).
+Some opt-in tests access a live account. Run an individual test with `cargo test --manifest-path src-tauri/Cargo.toml --locked TEST_NAME -- --ignored --test-threads=1`. For automatic multi-account recovery, pass `auto-chain` to the Python smoke test. It holds a separate queued message, then releases it and verifies the conversation ID, context, turn order and submission count through two automatic switches.
 
 After packaging, `cargo clean --manifest-path src-tauri/Cargo.toml` removes Rust build artifacts. The next build recompiles dependencies.
 
