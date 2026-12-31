@@ -8,7 +8,12 @@ const checkInterval = 6 * 60 * 60 * 1000;
 export function useUpdates() {
   const [state, setState] = useState({});
   const locked = useRef(false);
+  const managed = useRef(false);
   const check = useCallback(async (manual = false) => {
+    if (managed.current) {
+      if (manual) setState({ store: true });
+      return;
+    }
     if (locked.current) return;
     locked.current = true;
     if (manual) setState({ checking: true });
@@ -29,11 +34,22 @@ export function useUpdates() {
   }, []);
 
   useEffect(() => {
-    invoke("finish_update").then(() => check()).catch((error) => {
-      setState({ error: String(error) });
+    let stopped = false;
+    let timer;
+    invoke("finish_update").then((store) => {
+      if (stopped) return;
+      managed.current = store === true;
+      if (!managed.current) {
+        timer = setInterval(check, checkInterval);
+        return check();
+      }
+    }).catch((error) => {
+      if (!stopped) setState({ error: String(error) });
     });
-    const timer = setInterval(check, checkInterval);
-    return () => clearInterval(timer);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
   }, [check]);
 
   async function install() {
@@ -55,7 +71,8 @@ export function useUpdates() {
 export function UpdateNotice({ updates }) {
   const { state, install, dismiss } = updates;
   let message;
-  if (state.installed)
+  if (state.store) message = tr("Microsoft Store quản lý cập nhật cho phiên bản này.");
+  else if (state.installed)
     message =
       tr("Đang khởi động lại Orbit…") +
       " " +

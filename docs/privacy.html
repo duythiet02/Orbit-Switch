@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Privacy policy · Orbit Switch</title>
+  <meta name="description" content="How Orbit Switch uses local profiles, saved sessions and connections to external services on Windows.">
+  <link rel="icon" href="images/logo.png">
+  <style>
+    :root { color-scheme: light dark; --bg:#f5f8ff; --fg:#13213b; --dim:#465873; --link:#124fba; --line:#ccdaf1 }
+    @media (prefers-color-scheme:dark) { :root { --bg:#0a1120; --fg:#edf3ff; --dim:#b2c3df; --link:#8ac2ff; --line:#253958 } }
+    body { background:var(--bg); color:var(--fg); font:17px/1.65 system-ui,sans-serif; margin:0 }
+    main { max-width:44rem; margin:auto; padding:clamp(1.2rem,5vw,4rem) 1.3rem 5rem; overflow-wrap:anywhere }
+    nav a { display:inline-flex; align-items:center; gap:.75rem; font-weight:700; text-decoration:none }
+    h1,h2 { line-height:1.2; letter-spacing:-.03em }
+    h1 { margin:.75em 0 0; font-size:clamp(2.4rem,6vw,4rem) }
+    h2 { margin-top:1.7em; font-size:1.35rem }
+    a { color:var(--link); text-underline-offset:.18em }
+    li { margin:.75rem 0 }
+    ul { padding-left:1.3rem }
+    small { display:block; padding:.6rem 0 1.4rem; color:var(--dim); border-bottom:1px solid var(--line) }
+  </style>
+</head>
+<body>
+<main>
+  <nav><a href="./"><img src="images/logo.png" width="44" height="44" alt="">Orbit Switch</a></nav>
+  <h1>Privacy policy</h1>
+  <small>Windows app · Publisher Duy Thiết · Effective December 31, 2026</small>
+  <p>Orbit Switch manages coding tools on your PC. You do not need an Orbit account. The publisher does not operate a server that collects your sessions, prompts or usage history. Orbit does not sell your personal information or use it for advertising.</p>
+  <h2>What Orbit accesses on your PC</h2>
+  <ul>
+    <li>To identify accounts and switch profiles, Orbit reads supported client settings, Chrome profile information and sign-in records. These can include names, email addresses, avatars, account IDs, subscriptions, OAuth credentials and API keys.</li>
+    <li>To display limits and estimate costs, Orbit reads supported tools’ local usage records, token counts and quota information. Estimates may differ from provider billing.</li>
+    <li>To configure your tools, Orbit reads or writes connection settings, model names, file paths, prompts, skills and MCP server definitions. To coordinate switching, it checks running client processes. Optional Codex recovery reads local conversation and task records to identify and resume work.</li>
+  </ul>
+  <h2>When information leaves your device</h2>
+  <p>Sign-in, token refresh and quota checks communicate with the relevant provider or its client. Checks can run on launch and periodically. Services receive the credentials and request details needed for those actions, along with network information such as your IP address.</p>
+  <ul>
+    <li>If you enable Local Router, apps can send requests to a local loopback address. Orbit forwards requests, which can include code, prompts, attachments and conversation context, to endpoints you configure. Retries, fallback chains and account pools can use a different endpoint or account. Only configure destinations you trust and are authorized to use.</li>
+    <li>If you enable automatic switching or Codex resume, later work and existing conversation context may be processed under another selected account. Keep these features off for work that must stay with one account.</li>
+    <li>Some connections need a separate client. Orbit may retrieve the official Codex or Antigravity command-line tool from GitHub or Google when needed. Portable builds contact GitHub for updates. Microsoft Store manages updates for Store builds.</li>
+    <li>Third-party providers, browsers, Microsoft services, GitHub and external links have their own privacy practices. Optional sponsorship is handled by GitHub. Orbit does not process payment details.</li>
+  </ul>
+  <h2>Storage and retention</h2>
+  <p>Orbit stores data locally under your Windows profile, including <code>%LOCALAPPDATA%\OrbitDirect</code> or its Windows package equivalent. It uses Windows Data Protection (DPAPI) for saved session data and the profile vault. App preferences, usage metadata, exported files and external tools’ configuration files can be readable by other software running as you. Protect your Windows account and backups.</p>
+  <p>Saved profiles persist until removed. Deleted cards in a seven-day recycle bin can still be restored during that period. Local recovery copies, exports, client sessions and provider records may remain after a card is removed.</p>
+  <h2>Your controls</h2>
+  <p>Review or remove accounts and connections in Orbit. Turn off background actions, stop the router or unlink profiles when you no longer need them. Privacy mode masks identities on screen. JSON exports omit saved sessions and exclude API keys by default. Keep any export private.</p>
+  <p>To remove local data, restore client settings you want to keep, close Orbit and use Windows app reset or uninstall for the Store package. For portable builds, remove the OrbitDirect data folder when you no longer need it. Delete separate exports and backups as appropriate. To revoke access or manage records held by providers, use their account and privacy controls.</p>
+  <h2>Questions and changes</h2>
+  <p>For general privacy questions, contact the publisher through <a href="https://github.com/duythiet02/Orbit-Switch/issues">Orbit Switch support</a>. This is a public forum. Never post credentials, private code, identifying screenshots or account files. Updates to this policy will appear on this page with a revised effective date.</p>
+</main>
+</body>
+</html>

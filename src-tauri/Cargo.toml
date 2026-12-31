@@ -7,6 +7,7 @@ license="GPL-3.0-only"
 [build-dependencies]
 tauri-build= { version = "2", features = [] }
 [features]
+microsoft-store= []
 custom-protocol= ["tauri/custom-protocol"]
 [dependencies]
 base64="0.22.1"

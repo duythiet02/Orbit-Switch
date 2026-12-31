@@ -69,6 +69,7 @@
   "Khóa API không có hạn mức ChatGPT.": "ChatGPT limits do not apply to API keys.",
   "Phiên Codex không hợp lệ hoặc đã hết hạn. Hãy đăng nhập lại.": "Codex session invalid or expired. Sign in again.",
   "Không đọc được hạn mức Codex. Kiểm tra mạng và thử làm mới.": "Could not read Codex limits. Check your connection and refresh.",
+  "Microsoft Store quản lý cập nhật cho phiên bản này.": "Microsoft Store manages updates for this edition. Open Library in Microsoft Store to check for updates.",
   "Cập nhật Orbit": "Update Orbit",
   "Kiểm tra cập nhật": "Check for updates",
   "Đang kiểm tra phiên bản…": "Checking for updates…",

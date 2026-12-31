@@ -1,4 +1,4 @@
-﻿param([string]$Build='release')
+﻿param([string]$Build='release',[switch]$MicrosoftStore)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 $base=Join-Path $env:TEMP ('orbit-smoke-'+[guid]::NewGuid())
@@ -61,6 +61,12 @@ try {
  (FindControl '^Antigravity Desktop$').Current.Name
  (FindControl '^Gemini\b').Current.Name
  (FindControl '^Google accounts$').Current.Name
+ if($MicrosoftStore){
+  Click '^Check for updates$'
+  (FindControl '^Microsoft Store manages updates for this edition').Current.Name
+  NoControl '^Install update$'
+  Click '^Close$'
+ }
  Click '^Claude Code$'
  (FindControl '^Claude Code CLI$').Current.Name
  (FindControl '^Accounts Claude Code$').Current.Name

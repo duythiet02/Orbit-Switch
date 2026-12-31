@@ -205,6 +205,9 @@ async fn latest(client: &reqwest::Client) -> R<Option<(String, Asset)>> {
 
 #[tauri::command]
 pub async fn check_update() -> R<Option<String>> {
+    if cfg!(feature = "microsoft-store") {
+        return Ok(None);
+    }
     Ok(latest(&client()?).await?.map(|(tag, _)| tag))
 }
 
@@ -249,6 +252,9 @@ fn replace(path: &Path, asset: &Asset, bytes: &[u8]) -> R<()> {
 
 #[tauri::command]
 pub async fn install_update(app: tauri::AppHandle, tag: String) -> R<()> {
+    if cfg!(feature = "microsoft-store") {
+        return Err("Microsoft Store quản lý cập nhật cho phiên bản này.".into());
+    }
     let _guard = APP_CHANGE
         .try_lock()
         .map_err(|_| "Đang xử lý tài khoản. Hãy đợi thao tác trước hoàn tất.")?;
@@ -326,6 +332,9 @@ const CLEANUP: &str =
     "Orbit đã cập nhật nhưng chưa xóa được tệp .previous. Hãy kiểm tra thư mục ứng dụng.";
 
 pub fn wait_for_previous() {
+    if cfg!(feature = "microsoft-store") {
+        return;
+    }
     use windows_sys::Win32::{
         Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
         System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
@@ -425,7 +434,11 @@ fn cleanup(path: &Path, digest: &str) -> R<()> {
 }
 
 #[tauri::command]
-pub async fn finish_update() -> R<()> {
+// Tell the UI which update channel owns this installation.
+pub async fn finish_update() -> R<bool> {
+    if cfg!(feature = "microsoft-store") {
+        return Ok(true);
+    }
     let previous = PREVIOUS.lock().map_err(|_| CLEANUP)?.take();
     if let Some((path, digest)) = previous {
         for attempt in 0..5 {
@@ -445,12 +458,19 @@ pub async fn finish_update() -> R<()> {
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "microsoft-store")]
+    #[tokio::test]
+    async fn store_build_uses_store_updates_only() {
+        assert!(finish_update().await.unwrap());
+        assert!(check_update().await.unwrap().is_none());
+    }
     #[test]
     fn cleanup_checks_old_digest() {
         let dir = tempfile::tempdir().unwrap();
