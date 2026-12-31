@@ -1998,7 +1998,7 @@ body.dark .autoSwitchControls select option {
 .overviewEntry .toolsRow b { min-width:0; }
 .overviewApp small { color:var(--text-muted); font-size:11px; }
 .overviewEntry .quotaTop { flex-wrap:wrap; }
-.privateOrbit :is(.googleForm input,.googleForm select,.googleNote,.googleStatus[role=status],.warn,.notice,.accountTools input,.accountTools .resumeSelect) {
+.privateOrbit :is(.googleForm input,.googleForm select,.googleNote,.googleStatus[role=status],.warn,.notice,.accountTools input:not([type=checkbox]),.accountTools .resumeSelect) {
   filter:blur(7px); user-select:none;
 }
 

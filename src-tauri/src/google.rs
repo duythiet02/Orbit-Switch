@@ -234,6 +234,8 @@ fn enriched_list(book: &Book, vault: &AgySessionVault) -> Vec<Value> {
 
 mod cli_install;
 pub(crate) mod desktop_login;
+pub(crate) mod resume;
+mod welcome;
 
 pub fn cli() -> R<PathBuf> {
     let local = folder("LOCALAPPDATA")?;
@@ -930,10 +932,11 @@ fn guard() -> R<fs::File> {
         .truncate(false)
         .open(dir.join("google.lock"))
         .map_err(|_| "Không mở được kho Google")?;
-    fs2::FileExt::try_lock_exclusive(&file)
-        .map_err(|_| "Đang xử lý tài khoản. Hãy đợi thao tác trước hoàn tất.".to_string())?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|_| GOOGLE_BUSY.to_string())?;
     Ok(file)
 }
+
+const GOOGLE_BUSY: &str = "Đang xử lý tài khoản. Hãy đợi thao tác trước hoàn tất.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AgySwitch {
@@ -1239,7 +1242,22 @@ pub async fn google_accounts(
         }
         Some(AgySwitch::Manual) | None => None,
     };
-    accounts_action(op, email, profile, subscription, expected, mode, reloader).await
+    accounts_action(
+        op,
+        email,
+        profile,
+        subscription,
+        expected,
+        mode,
+        SwitchCheck::Regular(reloader),
+    )
+    .await
+}
+
+// Stop attempts originate exclusively from the verified Desktop hook.
+enum SwitchCheck {
+    Regular(Option<desktop::AgyHotReload>),
+    Stop(Box<resume::Attempt>),
 }
 
 async fn accounts_action(
@@ -1249,9 +1267,26 @@ async fn accounts_action(
     subscription: Option<String>,
     expected: Option<String>,
     mode: Option<AgySwitch>,
-    reloader: Option<desktop::AgyHotReload>,
+    check: SwitchCheck,
 ) -> R<Value> {
-    let _guard = guard()?;
+    let _guard = if matches!(check, SwitchCheck::Stop(_)) {
+        // A scheduled quota read can already own google.lock at the exact
+        // moment the Desktop signals exhaustion. Give that read time to end.
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                match guard() {
+                    Err(e) if e == GOOGLE_BUSY => {
+                        tokio::time::sleep(Duration::from_millis(200)).await
+                    }
+                    result => break result,
+                }
+            }
+        })
+        .await
+        .map_err(|_| GOOGLE_BUSY)??
+    } else {
+        guard()?
+    };
     let dir = data_dir()?;
     let home = folder("USERPROFILE")?;
     let mut book = open_index(&dir, op == "repair")?;
@@ -1291,6 +1326,15 @@ async fn accounts_action(
         }
     }
     let mut active = live.clone().unwrap_or_default();
+    let email = match &check {
+        SwitchCheck::Regular(_) => email,
+        SwitchCheck::Stop(attempt) => {
+            if mode != Some(AgySwitch::AutomaticHot) || active.is_empty() {
+                return Err(accounts::AGY_TASKS_UNKNOWN.into());
+            }
+            attempt.choose(&mut book, &active, &dir, &home).await?
+        }
+    };
     match (op.as_str(), mode) {
         ("read" | "repair", _) => {}
         ("overview", _) => {
@@ -1427,11 +1471,19 @@ async fn accounts_action(
             }
             // Re-read the task flags after the CLI status probe. A new task or
             // a restarted hub invalidates the earlier decision to switch.
-            if mode == AgySwitch::AutomaticHot
-                && desktop::inspect_agy_hot_reload(&home).await? != reloader
-            {
-                return Err(accounts::AGY_TASKS_UNKNOWN.into());
-            }
+            let cli_only = match &check {
+                SwitchCheck::Stop(attempt) => {
+                    attempt.claim(&home, &dir).await?;
+                    true
+                }
+                SwitchCheck::Regular(reloader) if mode == AgySwitch::AutomaticHot => {
+                    if desktop::inspect_agy_hot_reload(&home).await? != *reloader {
+                        return Err(accounts::AGY_TASKS_UNKNOWN.into());
+                    }
+                    reloader.is_some()
+                }
+                _ => false,
+            };
             // Save the outgoing account before changing the credential slot.
             let prev_snap = capture_live_snapshot(&home);
             if !active.is_empty() {
@@ -1451,7 +1503,6 @@ async fn accounts_action(
                 save_book(&dir, &book)?;
                 return Err(error);
             }
-            let cli_only = mode == AgySwitch::AutomaticHot && reloader.is_some();
             let reloaded = !cli_only
                 && matches!(
                     restart_agy_server_best_effort(&exe, mode).await,
@@ -1505,15 +1556,22 @@ async fn accounts_action(
             activate(&mut book, &verified);
             card(&mut book.list, &verified);
             let quota = refresh_usage(&mut book.list, &exe, &home, &verified).await;
-            if quota.is_err()
-                || !card(&mut book.list, &verified).rows.iter().any(|r| {
-                    r["verified_tier"]
-                        .as_str()
-                        .and_then(google_plan::normalize)
-                        .is_some()
-                })
+            if matches!(check, SwitchCheck::Regular(_))
+                && (quota.is_err()
+                    || !card(&mut book.list, &verified).rows.iter().any(|r| {
+                        r["verified_tier"]
+                            .as_str()
+                            .and_then(google_plan::normalize)
+                            .is_some()
+                    }))
             {
                 capture_plan_tier(&mut book.list, &exe, &verified).await;
+            }
+            if let SwitchCheck::Stop(attempt) = &check {
+                save_book(&dir, &book)?;
+                quota?;
+                attempt.confirm(&home, &dir, &book, &verified).await?;
+                return Ok(Value::Null);
             }
             if quota.is_err() {
                 notice = format!(
@@ -1523,6 +1581,11 @@ async fn accounts_action(
                 notice = format!(
                     "Đã chuyển phiên CLI sang {verified}. Cửa sổ Antigravity đang mở được giữ nguyên — hãy kiểm tra tài khoản trong ứng dụng trước khi tiếp tục."
                 );
+                if let (SwitchCheck::Regular(Some(owner)), Some(source)) = (&check, &live) {
+                    if let Err(e) = welcome::after_switch(&dir, owner, source, &verified).await {
+                        notice = e;
+                    }
+                }
             }
         }
         ("remove", _) => {

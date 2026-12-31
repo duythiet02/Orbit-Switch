@@ -7,8 +7,8 @@
     <a href="https://github.com/duythiet02/Orbit-Switch/stargazers"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/stars.svg" height="32" alt="GitHub stars"></a>
     <a href="https://github.com/duythiet02/Orbit-Switch/forks"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/forks.svg" height="32" alt="GitHub forks"></a>
   </p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.14/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.14">v0.6.14 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.15/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.15">v0.6.15 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
   <p><a href="https://duythiet02.github.io/Orbit-Switch/">Website</a> · <a href="docs/images/tour.gif">Screenshot tour</a></p>
 </div>
 
@@ -18,20 +18,23 @@
 
 ## Get started
 
-1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.14/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
+1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.15/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
 2. Select an app in the sidebar. Use **Accounts** to manage sign-ins or **Add API** to configure a provider.
 3. Choose a compatible connection and select **Apply**. For automatic failover, start **Local Router** and add a fallback step.
 
 Orbit opens in English by default. Choose Vietnamese under **Settings & backup** to switch languages. Orbit remembers your choice.
 
-### New in v0.6.14 · Switch CLI accounts while Antigravity Desktop is idle
+### New in v0.6.15 · Recover an Antigravity Desktop task after a quota limit
 
-After a task stops at a quota limit, Antigravity can keep its background service running. Orbit now checks task status twice, including child agents, so an idle service alone no longer blocks an automatic CLI switch.
+When Antigravity reports that a task stopped because its quota ran out, Orbit can switch to a saved account and ask Desktop to continue **in the original conversation**. Desktop stays open. Orbit checks the task, account and remaining quota, then requests continuation once to prevent a loop.
 
-1. In **Antigravity**, enable **Auto-switch accounts** and choose a quota threshold.
-2. Open **Account tools** with **Ctrl + Shift + K** and enable **Allow CLI switching while Antigravity is open with no running or pending tasks**.
+1. Save at least two Google sessions in the same group. Only group accounts authorized to share the task context. Ungrouped accounts share a group.
+2. In **Antigravity**, enable **Auto-switch accounts**. Open **Account tools** with **Ctrl + Shift + K** and enable **Allow CLI switching while Antigravity is open with no running or pending tasks**.
+3. Select **Resume the same task in Antigravity Desktop when quota runs out**. Keep Orbit running. This adds a [Google Stop hook](https://antigravity.google/docs/hooks/#stop) to `~/.gemini/config/hooks.json`. Turn the option off before moving Orbit.exe.
 
-Orbit waits and checks again if work is running or pending, a separate CLI is open, or it cannot verify the task state. This changes the CLI session only. If Desktop still shows the previous account, save your work and reopen it. [Check backup eligibility](docs/ACCOUNT-TOOLS.md#account-tools)
+**Optional welcome screen handling.** Orbit can select **Continue** on the recognized English welcome screen for accounts saved when you opt in. Both boxes must already be checked. This allows Google to use interaction data and send email updates. [Review the settings and safeguards](docs/ACCOUNT-TOOLS.md#antigravity-desktop-task-recovery)
+
+Recovery needs a new quota error from Desktop and a backup with quota left in every matching window. It can use a backup below the normal switching threshold if necessary. If Desktop keeps the previous sign-in or does not send the event, check the account and task manually. Full recovery after live quota exhaustion across two accounts has not been verified.
 
 ### Add Codex accounts without switching
 
@@ -79,7 +82,7 @@ Continuing a conversation with a backup account shares its context with that acc
 
 **Antigravity setup** — Sign in to Antigravity with your linked Chrome profile. If Orbit cannot find the CLI, it downloads the Windows x64 binary directly from Google (about 320 MB), verifies its SHA-512 digest, and continues automatically. Switching to a saved session also triggers setup if needed.
 
-**Upgrading to v0.6.14** — On v0.6.6–v0.6.13, approve the update and Orbit will restart automatically. On v0.6.2–v0.6.5, click the version in the sidebar, select **Update Orbit**, then close and reopen Orbit manually. On v0.6.1 or earlier, download the executable above. Orbit checks GitHub at startup and every six hours, waits for your approval and verifies the SHA-256 digest before installing. Optional Authenticode signature enforcement can be enabled at build time with `ORBIT_REQUIRE_SIGNED_UPDATES=1`.
+**Upgrading to v0.6.15** — On v0.6.6–v0.6.14, approve the update and Orbit will restart automatically. On v0.6.2–v0.6.5, click the version in the sidebar, select **Update Orbit**, then close and reopen Orbit manually. On v0.6.1 or earlier, download the executable above. Orbit checks GitHub at startup and every six hours, waits for your approval and verifies the SHA-256 digest before installing. Optional Authenticode signature enforcement can be enabled at build time with `ORBIT_REQUIRE_SIGNED_UPDATES=1`.
 
 <details>
 <summary>Verify the unsigned Windows executable</summary>
@@ -92,7 +95,7 @@ Run this command in PowerShell from the download folder and compare the result w
 (Get-FileHash .\Orbit.exe -Algorithm SHA256).Hash
 ```
 
-`877C53895C8D716B572A22018489EA5439A5B9A612CE7E5C0136D580CA1FF390`
+`6579C69080EC9C012E34C90759953765C70027F4D752C865B89961289CF25F1A`
 
 </details>
 
@@ -119,7 +122,7 @@ Run this command in PowerShell from the download folder and compare the result w
 
 | App | Account management |
 | --- | --- |
-| Antigravity | Link a Chrome profile for initial sign-in. Orbit uses the `agy` CLI to check sign-in status and remaining quota. |
+| Antigravity | Link a Chrome profile for sign-in. Orbit uses the `agy` CLI for status and quota checks. Optional [Desktop task recovery](docs/ACCOUNT-TOOLS.md#antigravity-desktop-task-recovery) can request continuation after a quota error. |
 | Codex | Manage sessions stored in `~/.codex/auth.json`. |
 | Claude Code | Save credentials and the `oauthAccount` entry in `~/.claude.json`. |
 | Gemini CLI | Manage CLI sessions and the list of Google accounts. |

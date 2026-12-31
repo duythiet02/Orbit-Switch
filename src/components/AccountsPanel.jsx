@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import AccountPlan from "./AccountPlan.jsx";
 import { tr, locale } from "../lib/i18n.js";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   Chrome,
   Trash2,
@@ -16,6 +17,7 @@ import {
   Clock3,
   Save,
   Zap,
+  X,
 } from "lucide-react";
 import { useAntigravitySetup } from "../lib/useAntigravitySetup.js";
 import { resolveGoogleSwitchAction, switchAccount } from "../lib/googleFlow.js";
@@ -168,6 +170,13 @@ export default function AccountsPanel({
   };
   const lastAttempt = useRef(0);
   const running = useRef(false);
+  const [resumeInstalled, setResumeInstalled] = useState(false);
+  const [welcomeEnabled, setWelcomeEnabled] = useState(false);
+  const [resumeListening, setResumeListening] = useState(false);
+  const [resumePending, setResumePending] = useState(false);
+  const [resumeStatus, setResumeStatus] = useState("");
+  const [resumeRefresh, setResumeRefresh] = useState(false);
+  const configQueue = useRef(Promise.resolve());
   const [watchDesktop, watch] = useState(0);
   const [desktopHint, setDesktopHint] = useState("");
   const missing = data.cli_found === false;
@@ -179,6 +188,57 @@ export default function AccountsPanel({
   const handled = useRef(null);
   const queuedChrome = useRef(null);
   const signedOut = missing ? tr("Chưa xác minh phiên") : tr("Chưa đăng nhập CLI");
+  const resumeReady = !!(threshold && options.hotSwitch && options.rotation &&
+    options.background && !agyExternalGateway && !missing && data.active &&
+    savedSnapCount >= 2 && !login && !edit && !confirm && !watchDesktop);
+
+  function syncResume(change = null, welcome = null) {
+    const saving = change !== null || welcome !== null;
+    const settings = {
+      change, welcome,
+      account: resumeReady ? data.active : "",
+      threshold: resumeReady ? threshold : 0,
+      model: options.model,
+    };
+    if (saving) setResumePending(true);
+    configQueue.current = configQueue.current.then(async () => {
+      try {
+        const state = await invoke("agy_resume_config", settings);
+        setResumeInstalled(state.installed);
+        setWelcomeEnabled(state.welcome);
+        setResumeListening(state.ready);
+        if (saving) setResumeStatus("");
+      } catch (e) {
+        setResumeListening(false);
+        setResumeStatus(String(e));
+      } finally {
+        if (saving) setResumePending(false);
+      }
+    });
+  }
+
+  useEffect(() => {
+    syncResume();
+  }, [resumeReady, threshold, data.active, options.model]);
+
+  useEffect(() => {
+    const subscription = listen("agy-stop-result", ({ payload }) => {
+      const messages = {
+        requested: "Đã yêu cầu Antigravity tiếp tục đúng tác vụ. Kiểm tra tiến độ trong Desktop.",
+        backup: "Không có phiên dự phòng cùng nhóm đủ hạn mức cho tác vụ này.",
+        busy: "Antigravity còn tác vụ khác đang chạy hoặc đang chờ. Chưa tự tiếp tục.",
+        blocked: "Chưa đủ điều kiện để tiếp tục tác vụ Antigravity an toàn.",
+        welcome: "Hãy kiểm tra màn hình chào trong Antigravity. Orbit chưa thể xác nhận để tiếp tục.",
+        check: "Chưa xác minh được việc tiếp tục. Kiểm tra tài khoản và tác vụ trong Antigravity.",
+        offline: "Kết nối với Antigravity bị ngắt. Hãy mở lại Orbit.",
+      };
+      if (messages[payload]) setResumeStatus(messages[payload]);
+      if (payload === "offline") setResumeListening(false);
+      if (payload !== "offline") setResumeRefresh(true);
+    });
+    const cleanup = subscription.catch(e => setResumeStatus(String(e)));
+    return () => { cleanup.then(unlisten => unlisten?.()); };
+  }, []);
 
   const publish = (result) => {
     set(result);
@@ -304,6 +364,12 @@ export default function AccountsPanel({
   useEffect(() => {
     refresh(true);
   }, []);
+
+  useEffect(() => {
+    if (!resumeRefresh || busy || running.current || login || edit || confirm) return;
+    setResumeRefresh(false);
+    run(tr("Đọc tài khoản…"), () => call("read"));
+  }, [resumeRefresh, busy, login, edit, confirm]);
 
   const seenRequest = useRef(0);
   useEffect(() => {
@@ -620,8 +686,15 @@ export default function AccountsPanel({
       )}
       <SafeSwitch app="agy" busy={busy} />
       {!edit && !confirm && <AccountTools toolsRef={tools} data={data} busy={busy}
+        resume={{ installed: resumeInstalled, pending: resumePending, ready: resumeReady && resumeListening,
+          welcome: welcomeEnabled, canEnableWelcome: savedSnapCount >= 2, toggle: syncResume }}
         privacy={privacy} togglePrivacy={togglePrivacy} options={options} change={change}
         switchTo={quickSwitch} action={(op,email,profile)=>run(tr("Đang cập nhật…"),()=>call(op,email,profile))}/>}
+      {resumeStatus && <p role="status" className="googleStatus">{tr(resumeStatus)}
+        <button type="button" className="iconMiniBtn" aria-label={tr("Đóng")} onClick={() => setResumeStatus("")}>
+          <X size={13} />
+        </button>
+      </p>}
       {!privacy && desktopHint && !data.active && (
         <p className="googleStatus">{tr("Lần đăng nhập Desktop gần nhất")} · <strong>{desktopHint}</strong></p>
       )}

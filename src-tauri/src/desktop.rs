@@ -443,12 +443,42 @@ fn is_shell_or_terminal(name: &str) -> bool {
 
 // Desktop's supervised hub stays open between tasks. It must never be killed
 // or restarted to refresh the CLI credentials.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgyHotReload {
     roots: Vec<ProcId>,
     services: Vec<ProcId>,
 }
 impl AgyHotReload {
+    pub(crate) fn trusted_hub(&self) -> Option<(u32, u32)> {
+        let ([app], [server]) = (self.roots.as_slice(), self.services.as_slice()) else {
+            return None;
+        };
+        let installed = google::desktop_login::executable()?;
+        let service = installed
+            .parent()?
+            .join("resources/bin/language_server.exe");
+        if !same_windows_file(&app.exe, &installed) || !same_windows_file(&server.exe, &service) {
+            return None;
+        }
+        for p in [app, server] {
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            // SAFETY: each successful OpenProcess is closed by OwnedHandle.
+            unsafe {
+                let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid);
+                if raw.is_null() {
+                    return None;
+                }
+                let owned = OwnedHandle::from_raw_handle(raw);
+                if query_creation_time(owned.as_raw_handle())? != p.started {
+                    return None;
+                }
+            }
+        }
+        Some((app.pid, server.pid))
+    }
+
     fn require_idle(&self, home: &Path) -> R<()> {
         if self.roots.is_empty() {
             return Err(accounts::AGY_TASKS_UNKNOWN.into());
@@ -461,6 +491,42 @@ impl AgyHotReload {
 }
 
 fn snapshot_agy_processes() -> R<Option<(Vec<ProcId>, Vec<ProcId>)>> {
+    agy_processes(None)
+}
+
+fn same_windows_file(a: &Path, b: &Path) -> bool {
+    a.components()
+        .map(|c| c.as_os_str().to_ascii_lowercase())
+        .eq(b.components().map(|c| c.as_os_str().to_ascii_lowercase()))
+}
+
+#[test]
+fn desktop_hook_identity_accepts_only_the_expected_installation() {
+    let target = Path::new(r"C:\Apps\Antigravity/Antigravity.exe");
+    assert!(same_windows_file(
+        target,
+        Path::new(r"c:\apps\antigravity\Antigravity.exe")
+    ));
+    assert!(!same_windows_file(
+        target,
+        Path::new(r"C:\Other\Antigravity\Antigravity.exe")
+    ));
+    assert!(!same_windows_file(
+        target,
+        Path::new(r"C:\Apps\Antigravity\Antigravity IDE.exe")
+    ));
+}
+
+pub(crate) async fn agy_stop_owner(pid: u32) -> R<AgyHotReload> {
+    tokio::task::spawn_blocking(move || {
+        let (roots, services) = agy_processes(Some(pid))?.ok_or(DEFERRED)?;
+        Ok(AgyHotReload { roots, services })
+    })
+    .await
+    .map_err(|_| UNKNOWN)?
+}
+
+fn agy_processes(hook_pid: Option<u32>) -> R<Option<(Vec<ProcId>, Vec<ProcId>)>> {
     use std::collections::HashMap;
     use windows_sys::Win32::{
         Foundation::{GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
@@ -593,6 +659,39 @@ fn snapshot_agy_processes() -> R<Option<(Vec<ProcId>, Vec<ProcId>)>> {
             return Err(DEFERRED.into());
         }
         services.push(svc_info);
+    }
+
+    if let Some(pid) = hook_pid {
+        // Windows runs Antigravity command hooks under cmd.exe. A CLI,
+        // unrelated terminal, or replaced process cannot authorize a switch.
+        let (args, hook) = open_info(pid).ok_or(DEFERRED)?;
+        let shell_pid = tree.get(&pid).ok_or(DEFERRED)?.0;
+        let (shell_args, shell) = open_info(shell_pid).ok_or(DEFERRED)?;
+        let owner = tree.get(&shell_pid).ok_or(DEFERRED)?.0;
+        let desktop = google::desktop_login::executable().ok_or(DEFERRED)?;
+        let bin = desktop
+            .parent()
+            .ok_or(DEFERRED)?
+            .join("resources")
+            .join("bin")
+            .join("language_server.exe");
+        if !same_windows_file(&hook.exe, &env::current_exe().map_err(|_| DEFERRED)?)
+            || !same_windows_file(
+                &shell.exe,
+                &folder("SystemRoot")?.join("System32").join("cmd.exe"),
+            )
+            || !has_cmd_flag(&args, "--orbit-agy-stop")
+            || !shell_args.contains("--orbit-agy-stop")
+            || shell.started > hook.started
+            || roots.len() != 1
+            || !same_windows_file(&roots[0].exe, &desktop)
+            || services.len() != 1
+            || services[0].pid != owner
+            || services[0].started > shell.started
+            || !same_windows_file(&services[0].exe, &bin)
+        {
+            return Err(DEFERRED.into());
+        }
     }
 
     if has_wsl_vm {

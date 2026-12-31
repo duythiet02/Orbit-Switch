@@ -701,6 +701,10 @@ fn request_exit(app: &tauri::AppHandle) {
 }
 
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--orbit-agy-stop")) {
+        google::resume::report();
+        return;
+    }
     if env::args().nth(1).as_deref() == Some("--orbit-claude-quota") {
         if accounts::claude_meter::report().is_err() {
             std::process::exit(1);
@@ -765,6 +769,7 @@ fn main() {
             diagnostics,
             google::desktop_login::prepare_agy,
             google::desktop_login::desktop_status,
+            google::resume::agy_resume_config,
             google::google_accounts,
             tray::quota_status,
             accounts::launch_project,

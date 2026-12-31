@@ -2053,15 +2053,22 @@ fn agy_summaries(home: &Path) -> R<Option<rusqlite::Connection>> {
 
 pub(crate) const AGY_TASKS_UNKNOWN: &str =
     "Đã hoãn chuyển nhanh vì chưa xác minh được trạng thái tác vụ Antigravity. Orbit sẽ tự kiểm tra lại.";
-const AGY_TASKS_BUSY: &str =
+pub(crate) const AGY_TASKS_BUSY: &str =
     "Đã hoãn chuyển nhanh vì Antigravity vẫn ghi nhận tác vụ đang chạy hoặc đang chờ. Orbit sẽ tự kiểm tra lại.";
 
 /// A Desktop hub outlives individual turns. Read only activity flags, including
 /// child agents and older conversations omitted from the resume picker.
 pub(crate) fn require_agy_idle_tasks(home: &Path) -> R<()> {
-    let conn = agy_summaries(home)
+    agy_task_check(home, None).map(|_| ())
+}
+
+// A native Stop callback still owns its turn until it answers. Only that
+// verified top-level turn can be in RUNNING state during the callback.
+pub(crate) fn agy_task_check(home: &Path, stopping: Option<&str>) -> R<Option<String>> {
+    let mut conn = agy_summaries(home)
         .map_err(|_| AGY_TASKS_UNKNOWN)?
         .ok_or(AGY_TASKS_UNKNOWN)?;
+    let conn = conn.transaction().map_err(|_| AGY_TASKS_UNKNOWN)?;
     let waiting = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversation_summaries')
@@ -2071,12 +2078,33 @@ pub(crate) fn require_agy_idle_tasks(home: &Path) -> R<()> {
         )
         .map_err(|_| AGY_TASKS_UNKNOWN)?;
     let waiting_flag = if waiting { "has_waiting_steps" } else { "0" };
+    let mut turn = None;
+    if let Some(id) = stopping {
+        let sql = format!(
+            "SELECT last_user_input_time,last_user_input_step_index FROM conversation_summaries
+             WHERE conversation_id=?1 AND coalesce(parent_conversation_id,'')=''
+             AND nesting_depth=0 AND app_data_dir='antigravity' AND killed=0 AND {waiting_flag}=0
+             AND status IN ('CASCADE_RUN_STATUS_RUNNING','CASCADE_RUN_STATUS_IDLE')
+             AND not_fully_idle IN (0,1) AND length(last_user_input_time)>0 AND last_user_input_step_index>=0"
+        );
+        let (time, step): (String, i64) = conn
+            .query_row(&sql, [id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|_| AGY_TASKS_UNKNOWN)?;
+        turn = Some(crate::store::hash(&(id, time, step)));
+    }
+    let filter = if stopping.is_some() {
+        " AND conversation_id IS NOT ?1"
+    } else {
+        ""
+    };
     let sql = format!(
         "SELECT status, not_fully_idle, killed, {waiting_flag}
-         FROM conversation_summaries WHERE killed IS NOT 1"
+         FROM conversation_summaries WHERE killed IS NOT 1{filter}"
     );
     let mut stmt = conn.prepare(&sql).map_err(|_| AGY_TASKS_UNKNOWN)?;
-    let mut rows = stmt.query([]).map_err(|_| AGY_TASKS_UNKNOWN)?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(stopping))
+        .map_err(|_| AGY_TASKS_UNKNOWN)?;
     while let Some(row) = rows.next().map_err(|_| AGY_TASKS_UNKNOWN)? {
         let status = row
             .get_ref(0)
@@ -2092,7 +2120,7 @@ pub(crate) fn require_agy_idle_tasks(home: &Path) -> R<()> {
             _ => return Err(AGY_TASKS_UNKNOWN.into()),
         }
     }
-    Ok(())
+    Ok(turn)
 }
 
 fn scan_agy_candidates(home: &Path) -> R<Vec<ResumeCandidate>> {

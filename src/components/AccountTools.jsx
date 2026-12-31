@@ -22,6 +22,7 @@ export default function AccountTools({
   switchTo,
   privacy,
   togglePrivacy,
+  resume,
 }) {
   const [path, setPath] = useState("");
   const [launching, setLaunching] = useState(false);
@@ -116,6 +117,30 @@ export default function AccountTools({
           ))}
         </select>
       </div>
+      <div className="toolsRow">
+        <label>
+          <input type="checkbox" checked={resume.installed}
+            disabled={!!busy || resume.pending}
+            onChange={e => resume.toggle(e.target.checked)} />
+          {tr("Hết hạn mức, tiếp tục đúng tác vụ trong Antigravity Desktop")}
+        </label>
+      </div>
+      <p>
+        {tr("Thêm hook Stop của Google. Tài khoản dự phòng cùng nhóm có thể nhận ngữ cảnh tác vụ. Orbit chỉ yêu cầu tiếp tục một lần và giữ Desktop mở.")}
+        {resume.installed && " " + tr("Nếu tác vụ đã dừng vì hết hạn mức, Orbit có thể dùng phiên còn dưới ngưỡng khi không có lựa chọn tốt hơn.")}
+        {resume.installed && !resume.ready && " " + tr("Đang tạm dừng. Cần hai phiên Google, tự chuyển, chuyển CLI và chuyển nền.")}
+      </p>
+      {resume.installed && <>
+        <div className="toolsRow">
+          <label>
+            <input type="checkbox" checked={resume.welcome}
+              disabled={!!busy || resume.pending || (!resume.welcome && !resume.canEnableWelcome)}
+              onChange={e => resume.toggle(null, e.target.checked)} />
+            {tr("Tự bấm Continue ở màn hình chào khi tự chuyển tài khoản")}
+          </label>
+        </div>
+        <p>{tr("Chỉ cho các phiên đã lưu lúc bật. Giữ hai ô đã chọn, cho phép Google dùng dữ liệu tương tác và gửi email. Nếu nội dung thay đổi, Orbit sẽ dừng.")}</p>
+      </>}
       <p>
         {tr("Chỉ chuyển trong cùng nhóm, kể cả nhóm để trống. Cảnh báo ở 20%, 10% và 5%.")}
       </p>
