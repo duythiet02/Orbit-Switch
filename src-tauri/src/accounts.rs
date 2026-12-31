@@ -688,55 +688,47 @@ fn codex_card_matches(card: &AppAccount, live: &Value) -> bool {
     }
 }
 
+fn codex_account_id(book: &AppAccountBook, auth: &Value, label: &str) -> String {
+    let items = book.apps.get("codex").map(Vec::as_slice).unwrap_or(&[]);
+    match classify_codex_identity(auth) {
+        CodexIdentity::Conflict => String::new(),
+        CodexIdentity::Valid {
+            workspace, user_id, ..
+        } => {
+            // Only unused cards can be matched by label alone.
+            if let Some(found) = items.iter().find(|card| {
+                codex_session::snapshot(card).is_ok_and(|saved| codex_same_identity(&saved, auth))
+            }) {
+                return found.id.clone();
+            }
+            if let Some(found) = items.iter().find(|card| {
+                !card.files.values().any(Option::is_some) && card.label.eq_ignore_ascii_case(label)
+            }) {
+                return found.id.clone();
+            }
+            codex_workspace_slug(label, &workspace, user_id.as_deref(), items)
+        }
+        CodexIdentity::Missing => {
+            let key = account_id(book, "codex", label);
+            if items
+                .iter()
+                .any(|c| c.id == key && !codex_card_matches(c, auth))
+            {
+                return String::new();
+            }
+            key
+        }
+    }
+}
+
 fn account_id_for_live(home: &Path, book: &AppAccountBook, app: &str, label: &str) -> String {
     if app == "codex" {
-        if let Ok(Some(raw)) = read_opt(&home.join(".codex/auth.json")) {
-            if let Ok(live) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-                match classify_codex_identity(&live) {
-                    // Never fall back to email matching when workspace/user claims conflict (BUG-05).
-                    CodexIdentity::Conflict => return String::new(),
-                    CodexIdentity::Valid {
-                        workspace, user_id, ..
-                    } => {
-                        let items = book.apps.get("codex").map(Vec::as_slice).unwrap_or(&[]);
-                        // 1. Strict match: same workspace + user/email
-                        if let Some(found) = items.iter().find(|card| {
-                            card.files
-                                .get("auth.json")
-                                .and_then(Option::as_deref)
-                                .and_then(|s| {
-                                    serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}'))
-                                        .ok()
-                                })
-                                .is_some_and(|saved| codex_same_identity(&saved, &live))
-                        }) {
-                            return found.id.clone();
-                        }
-                        // 2. Uncaptured card with matching label
-                        if let Some(found) = items.iter().find(|card| {
-                            !card.files.values().any(Option::is_some)
-                                && card.label.eq_ignore_ascii_case(label)
-                        }) {
-                            return found.id.clone();
-                        }
-                        // 3. Never fall through to email-only matching when live identity is known.
-                        return codex_workspace_slug(label, &workspace, user_id.as_deref(), items);
-                    }
-                    CodexIdentity::Missing => {
-                        let key = account_id(book, app, label);
-                        if book.apps.get(app).is_some_and(|items| {
-                            items
-                                .iter()
-                                .any(|c| c.id == key && !codex_card_matches(c, &live))
-                        }) {
-                            return String::new();
-                        }
-                        return key;
-                    }
-                }
-            }
-        }
-        return String::new();
+        return read_opt(&home.join(".codex/auth.json"))
+            .ok()
+            .flatten()
+            .and_then(|raw| codex_session::parse(&raw).ok())
+            .map(|live| codex_account_id(book, &live, label))
+            .unwrap_or_default();
     }
     account_id(book, app, label)
 }
@@ -810,6 +802,16 @@ fn opencode_distinct_accounts_and_refresh() {
         open_identity(r#"{"opencode-go":{"key":"two"}}"#)
     );
 }
+fn codex_has_credentials(v: &Value) -> bool {
+    let has_api = v["OPENAI_API_KEY"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_tokens = ["access_token", "id_token", "refresh_token"]
+        .iter()
+        .any(|k| v["tokens"][*k].as_str().is_some_and(|s| !s.is_empty()));
+    has_api || has_tokens
+}
+
 /// Detect non-secret live account display label and plan without exposing tokens.
 pub fn detect_live(home: &Path, app: &str) -> (bool, String, String) {
     match app {
@@ -820,12 +822,6 @@ pub fn detect_live(home: &Path, app: &str) -> (bool, String, String) {
             let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
                 return (false, String::new(), String::new());
             };
-            let has_api = v["OPENAI_API_KEY"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty());
-            let has_tokens = ["access_token", "id_token", "refresh_token"]
-                .iter()
-                .any(|k| v["tokens"][*k].as_str().is_some_and(|s| !s.is_empty()));
             let email = v["tokens"]["id_token"]
                 .as_str()
                 .and_then(jwt_email)
@@ -835,7 +831,7 @@ pub fn detect_live(home: &Path, app: &str) -> (bool, String, String) {
                         .filter(|s| !s.trim().is_empty())
                         .map(str::to_ascii_lowercase)
                 });
-            if !has_api && !has_tokens && email.is_none() {
+            if !codex_has_credentials(&v) && email.is_none() {
                 return (false, String::new(), String::new());
             }
             let plan = codex_plan(&v).unwrap_or_default().to_ascii_lowercase();
@@ -1554,6 +1550,53 @@ fn switch_target<'a>(book: &'a AppAccountBook, app: &str, id: &str) -> R<&'a App
     Ok(target)
 }
 
+fn validate_codex_capture(book: &AppAccountBook, key: &str, auth: &Value) -> R<()> {
+    if key.is_empty() || classify_codex_identity(auth) == CodexIdentity::Conflict {
+        return Err(CODEX_MISMATCH.into());
+    }
+    let Some(card) = book
+        .apps
+        .get("codex")
+        .and_then(|cards| cards.iter().find(|c| c.id == key))
+    else {
+        return Ok(());
+    };
+    if !codex_card_matches(card, auth) {
+        return Err(CODEX_MISMATCH.into());
+    }
+    if let Ok(saved) = codex_session::snapshot(card) {
+        if codex_same_identity(&saved, auth)
+            && codex_auth_is_newer(&saved, auth)
+            && codex_renewable(auth)
+        {
+            return Err(codex_session::CHANGED.into());
+        }
+        if codex_renewable(&saved) && (!codex_renewable(auth) || !codex_auth_valid(auth)) {
+            return Err(codex_session::INCOMPLETE.into());
+        }
+    }
+    Ok(())
+}
+
+fn upsert_capture(book: &mut AppAccountBook, app: &str, snapshot: AppAccount) {
+    let items = book.apps.entry(app.to_owned()).or_default();
+    if let Some(existing) = items.iter_mut().find(|a| a.id == snapshot.id) {
+        existing.label = snapshot.label;
+        if !snapshot.profile.is_empty() {
+            existing.profile = snapshot.profile;
+        }
+        if !snapshot.plan.is_empty() {
+            existing.plan = snapshot.plan;
+        }
+        existing.sync_pending = false;
+        existing.files = snapshot.files;
+        existing.claude_oauth_account = snapshot.claude_oauth_account;
+        existing.captured_at = snapshot.captured_at;
+    } else {
+        items.push(snapshot);
+    }
+}
+
 pub fn app_accounts_at(
     home: &Path,
     dir: &Path,
@@ -1656,33 +1699,9 @@ pub fn app_accounts_at(
                     .ok_or(CODEX_MISMATCH)?;
                 let live = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
                     .map_err(|_| CODEX_MISMATCH)?;
-                if let Some(saved) = book
-                    .apps
-                    .get(app)
-                    .and_then(|items| items.iter().find(|c| c.id == key))
-                    .and_then(|c| codex_session::snapshot(c).ok())
-                {
-                    if codex_same_identity(&saved, &live)
-                        && codex_auth_is_newer(&saved, &live)
-                        && codex_renewable(&live)
-                    {
-                        return Err(codex_session::CHANGED.into());
-                    }
-                    if codex_renewable(&saved)
-                        && (!codex_renewable(&live) || !codex_auth_valid(&live))
-                    {
-                        return Err(codex_session::INCOMPLETE.into());
-                    }
-                }
-                if key.is_empty()
-                    || Some(raw) != observed.as_ref()
+                validate_codex_capture(&book, &key, &live)?;
+                if Some(raw) != observed.as_ref()
                     || read_opt(&home.join(".codex/auth.json"))? != observed
-                    || classify_codex_identity(&live) == CodexIdentity::Conflict
-                    || book.apps.get(app).is_some_and(|items| {
-                        items
-                            .iter()
-                            .any(|c| c.id == key && !codex_card_matches(c, &live))
-                    })
                 {
                     return Err(CODEX_MISMATCH.into());
                 }
@@ -1690,21 +1709,10 @@ pub fn app_accounts_at(
             if key.is_empty() {
                 return Err("Nhãn tài khoản không hợp lệ.".into());
             }
-            let items = book.apps.entry(app.to_owned()).or_default();
-            if let Some(existing) = items.iter_mut().find(|a| a.id == key) {
-                existing.label = display;
-                if !profile.is_empty() {
-                    existing.profile = profile.to_owned();
-                }
-                if !plan.is_empty() {
-                    existing.plan = plan;
-                }
-                existing.sync_pending = false;
-                existing.files = files;
-                existing.claude_oauth_account = claude_oauth;
-                existing.captured_at = unix_secs();
-            } else {
-                items.push(AppAccount {
+            upsert_capture(
+                &mut book,
+                app,
+                AppAccount {
                     id: key,
                     label: display,
                     profile: profile.to_owned(),
@@ -1713,8 +1721,8 @@ pub fn app_accounts_at(
                     files,
                     claude_oauth_account: claude_oauth,
                     ..Default::default()
-                });
-            }
+                },
+            );
             save_book(dir, &book)?;
             notice = "Đã lưu phiên mã hóa Windows DPAPI. Lần sau chỉ cần bấm Chuyển.".into();
         }
@@ -2851,7 +2859,12 @@ fn fresh_login(app: &str, files: &SessionFiles, previous: Option<&SessionFiles>)
 }
 
 #[tauri::command]
-pub async fn app_account_login(app: String, profile: String, label: String) -> R<Value> {
+pub async fn app_account_login(
+    app: String,
+    profile: String,
+    label: String,
+    switch_id: Option<String>,
+) -> R<Value> {
     google::check_profile(&profile)?;
     google::chrome()?;
     let dir = folder("LOCALAPPDATA")?.join("OrbitDirect");
@@ -2862,7 +2875,7 @@ pub async fn app_account_login(app: String, profile: String, label: String) -> R
     };
     let _lock = desktop::lock_change()?;
     let _guard = session_guard(&dir)?;
-    login_account(app, profile, label, codex).await
+    login_account(app, profile, label, codex, switch_id.as_deref()).await
 }
 
 async fn login_account(
@@ -2870,6 +2883,7 @@ async fn login_account(
     profile: String,
     label: String,
     prepared: Option<PathBuf>,
+    switch_id: Option<&str>,
 ) -> R<Value> {
     if !supports_snapshot(&app) && app != "claude" {
         return Err("Ứng dụng không hợp lệ.".into());
@@ -2892,7 +2906,7 @@ async fn login_account(
             Some(path) => path,
             None => codex_install::install(&dir).await?,
         };
-        return codex_login::login(&exe, &home, &dir, &profile, &label).await;
+        return codex_login::login(&exe, &home, &dir, &profile, &label, switch_id).await;
     }
     let Some(exe) = cli else {
         google::browse(&profile, login_web_url(&app))?;

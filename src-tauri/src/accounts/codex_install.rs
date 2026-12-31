@@ -140,7 +140,8 @@ async fn isolated_install_login() {
     fs::write(&session, b"{}").unwrap();
     let dir = root.join("OrbitDirect");
     let dest = path(&dir);
-    let login = |profile: &str| login_account("codex".into(), profile.into(), String::new(), None);
+    let login =
+        |profile: &str| login_account("codex".into(), profile.into(), String::new(), None, None);
     assert!(login("Profile 8").await.is_err());
     assert!(!dest.exists());
     fs::create_dir_all(dest.parent().unwrap()).unwrap();

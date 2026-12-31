@@ -1,4 +1,4 @@
-# Orbit Switch 0.6.12
+# Orbit Switch 0.6.13
 
 ## Dashboard
 
@@ -7,6 +7,8 @@ Open **Dashboard** to review all six platforms. The refresh runs up to three che
 Use **Web sign-in only** to open the provider's site in the selected Chrome profile without installing a CLI or replacing a local session. Use **Sign in now** for a CLI session. When Codex is missing, its separate preparation button can download and verify the CLI before you begin signing in.
 
 ## Codex sessions
+
+Use **Add from Chrome → Sign in now** to add an account. Your first sign-in becomes active. If you already have a Codex session, Orbit saves a different account or workspace as a backup without changing your active session. **Sign in again** on a backup also leaves the active account in place. Select **Switch** to change accounts manually, or enable **Auto-switch accounts & continue agent** for confirmed quota failures.
 
 Save the account in Orbit once and leave Orbit running. Every 15 seconds, Orbit checks for changes to `%USERPROFILE%\.codex\auth.json`. When Codex writes a newer session that can be renewed, Orbit updates the encrypted copy for the same account and workspace. The Accounts panel can stay closed. The background check skips custom `CODEX_HOME` directories and never adds a new account.
 
@@ -31,6 +33,7 @@ In Orbit, press **Ctrl + Shift + K** to open Google account tools. **Ctrl + Shif
 - **Antigravity CLI switching** is opt-in for automatic changes. Orbit can switch the CLI while a verified Desktop window remains open if there are no worker processes or independent CLI sessions. Active workers defer the switch. Restart Desktop yourself if it still shows the old account.
 - **Manual CLI resume** (Codex) and **Resume a task** (other apps) let you reopen saved work from the original trusted folder. OpenCode uses `/sessions` and Antigravity requires the conversation ID. Claude Desktop uses its own history.
 - **Codex Desktop prerequisites.** Use the packaged Windows app, the default local Codex profile, a visible Desktop window and a saved backup account authorized for the conversation. Keep Orbit running. Enable **Auto-switch accounts & continue agent**. An ordinary network error or temporary rate limit does not start recovery.
+- **Codex backup order.** Auto Pool checks all saved backups and skips blocked accounts or accounts with any exhausted quota window. It picks the earliest upcoming reset across the available windows. Accounts with no known upcoming reset come last. Ties follow the saved account order, regardless of plan or remaining percentage.
 - **Waiting and stopping.** Independent CLIs, unfinished tasks and queued messages postpone the countdown. Orbit rechecks the failed turn and the owning process before requesting exit. If Desktop cannot exit normally, check for an open dialog and re-enable monitoring after resolving it. Orbit never force-kills Desktop. If a conversation cannot be verified after reopening, check the active account and message queue before retrying. A new turn cannot resume an interrupted tool process at the same instruction.
 - **Test coverage.** Quota errors and account responses are simulated locally in the multi-account test. The Codex app-server, task history, queue and Orbit UI run in a disposable profile. A live two-account Desktop quota event has not been verified.
 - **Codex Smart Auto Resume** (optional, Codex Desktop only) can send conversation context to a backup account. Use only accounts authorized for that work. Orbit watches one active local Codex thread (for up to 8 hours) or runs in continuous **Auto Pool** mode across actively held threads. Per-task recovery chains persist across restarts to avoid ping-ponging accounts for the same turn and reset automatically when the user starts a new turn. Before closing Codex Desktop, Orbit checks for external Codex CLIs (without blindly skipping shells opened inside Desktop) and shows a global countdown banner (**Switch now**, **Wait until idle**, or **Cancel**). If backups are depleted or unreadable, Orbit reports the specific wait reason per thread without blocking other threads or new backups. Atomic receipts (`persist_noclobber`) track lifecycle stages (`pre_close`, `swapping`, `swapped`, `submitting`, `committed`, `ambiguous`, `canceled`, `blocked_other`, `failed_before_submit`) so pre-close stale claims recover cleanly after a crash while swapping/submitted/ambiguous turns never duplicate. Codex CLI manual resume also supports explicit thread UUIDs (`codex resume <UUID>`).

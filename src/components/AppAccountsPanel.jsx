@@ -350,7 +350,7 @@ export default function AppAccountsPanel({
     run(tr("Đang đọc tài khoản…"), () => call("read"));
   }, [appId]);
 
-  async function openLinkForm(existing = null) {
+  async function openLinkForm(existing = null, switchId = null) {
     await run(tr("Đọc hồ sơ Chrome…"), async () => {
       const list = await invoke("chrome_profiles");
       if (!list.length) throw tr("Hãy tạo hồ sơ trong Chrome trước.");
@@ -365,6 +365,7 @@ export default function AppAccountsPanel({
         list[0];
       setEdit({
         id: existing?.id || "",
+        switchId,
         profile: match.id,
         label: existing?.label || match.email || match.name || "",
       });
@@ -379,7 +380,7 @@ export default function AppAccountsPanel({
     });
   }
 
-  function loginWithChrome(targetProfile, targetLabel) {
+  function loginWithChrome(targetProfile, targetLabel, switchId = null) {
     setEdit(null);
     const title =
       appId === "codex" && data?.cli_found === false
@@ -392,8 +393,10 @@ export default function AppAccountsPanel({
           app: appId,
           profile: targetProfile,
           label: targetLabel || "",
+          switchId: appId === "codex" ? switchId : null,
         });
         setData(res);
+        if (appId === "codex") setQuotaTick((n) => n + 1);
         if (res.notice) {
           setNotice(res.notice);
           onMessage?.(res.notice);
@@ -420,9 +423,9 @@ export default function AppAccountsPanel({
     if (card.has_snapshot) {
       quickSwitch(card);
     } else if (card.profile) {
-      loginWithChrome(card.profile, card.label);
+      loginWithChrome(card.profile, card.label, card.id);
     } else {
-      openLinkForm(card);
+      openLinkForm(card, card.id);
     }
   }
 
@@ -656,7 +659,7 @@ export default function AppAccountsPanel({
                               ? ` · ${resume.state.last_switched_to}`
                               : ""
                           }`
-                        : tr("Đang theo dõi liên tục · Tự chọn tài khoản còn nhiều quota nhất & gửi lệnh tiếp tục agent")
+                        : tr("Đang theo dõi liên tục · Ưu tiên tài khoản còn quota có giờ đặt lại gần nhất")
                     : codexErrorPhase || resume.error
                       ? tr("Chế độ theo dõi đã dừng do lỗi — kiểm tra chi tiết bên dưới rồi bật lại.")
                       : tr("Gạt bật để tự theo dõi hết quota, đổi sang tài khoản dự phòng và gửi lệnh tiếp tục cho agent.")
@@ -793,9 +796,9 @@ export default function AppAccountsPanel({
             <button
               type="button"
               disabled={!!busy}
-              onClick={() => loginWithChrome(edit.profile, edit.label.trim())}
+              onClick={() => loginWithChrome(edit.profile, edit.label.trim(), edit.switchId)}
             >
-              <Chrome /> {tr("Đăng nhập ngay")}
+              <Chrome /> {appId === "codex" && edit.switchId ? tr("Đăng nhập và chuyển") : tr("Đăng nhập ngay")}
             </button>
             {appId !== "claude" && (
               <button type="button" disabled={!!busy} onClick={()=>run(tr("Đang mở Chrome…"),async()=>{

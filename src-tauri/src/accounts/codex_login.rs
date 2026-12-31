@@ -3,6 +3,9 @@ use tokio::io::AsyncWriteExt;
 
 const FAILED: &str = "Không thể đăng nhập Codex. Hãy cập nhật Codex CLI và thử lại.";
 const CHANGED: &str = "Phiên Codex đã thay đổi trong khi đăng nhập. Hãy thử lại.";
+const BACKUP_SAVED: &str = "Đã lưu tài khoản Codex dự phòng. Tài khoản đang dùng vẫn giữ nguyên.";
+const SWITCH_MISMATCH: &str =
+    "Tài khoản đăng nhập không khớp với thẻ đã chọn. Orbit chưa chuyển tài khoản.";
 const TIMEOUT: &str = "Hết thời gian chờ xác nhận trên Chrome (180s).";
 
 async fn authorize(child: &mut tokio::process::Child, open: impl FnOnce(&str) -> R<()>) -> R<()> {
@@ -110,6 +113,7 @@ pub(super) async fn login(
     dir: &Path,
     profile: &str,
     label: &str,
+    switch_id: Option<&str>,
 ) -> R<Value> {
     let path = home.join(".codex/auth.json");
     let previous = read_opt(&path)?;
@@ -120,7 +124,7 @@ pub(super) async fn login(
     let staged = temp.path().join("auth.json");
     let fresh = read_opt(&staged)?;
     fs::remove_file(staged).map_err(|_| FAILED)?;
-    commit_session(home, dir, profile, label, previous, fresh)
+    commit_session(home, dir, profile, label, previous, fresh, switch_id)
 }
 
 fn commit_session(
@@ -130,16 +134,20 @@ fn commit_session(
     label: &str,
     previous: Option<String>,
     fresh: Option<String>,
+    switch_id: Option<&str>,
 ) -> R<Value> {
     let path = home.join(".codex/auth.json");
-    let auth: Value = serde_json::from_str(fresh.as_deref().ok_or(FAILED)?).map_err(|_| FAILED)?;
+    let auth = codex_session::parse(fresh.as_deref().ok_or(FAILED)?)?;
     let email = auth["tokens"]["id_token"]
         .as_str()
         .and_then(jwt_email)
         .ok_or(FAILED)?;
     if !auth["tokens"]["access_token"]
         .as_str()
-        .is_some_and(|s| !s.is_empty())
+        .is_some_and(|s| !s.trim().is_empty())
+        || auth["OPENAI_API_KEY"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
     {
         return Err(FAILED.into());
     }
@@ -147,36 +155,81 @@ fn commit_session(
         return Err(FAILED.into());
     }
     let mut book = read_book(dir)?;
-    if read_opt(&path)? != previous {
-        return Err(CHANGED.into());
+    let observed = read_opt(&path)?;
+    let active = observed.as_deref().map(codex_session::parse).transpose()?;
+    // Desktop may renew the same account while Chrome is open. Never replace
+    // such a renewal, or proceed across a concurrent sign-out or account change.
+    let is_backup = switch_id.is_none()
+        && active
+            .as_ref()
+            .is_some_and(|live| codex_has_credentials(live) && !codex_same_identity(live, &auth));
+    if observed != previous {
+        let same_account = previous
+            .as_deref()
+            .and_then(|raw| codex_session::parse(raw).ok())
+            .zip(active.as_ref())
+            .is_some_and(|(before, current)| codex_same_identity(&before, current));
+        if !is_backup || !same_account {
+            return Err(CHANGED.into());
+        }
     }
-    // Preserve outgoing account without healing/mutating live auth.json during login commit (BUG-40).
+    if is_backup && (!codex_auth_valid(&auth) || !codex_renewable(&auth)) {
+        return Err(codex_session::INCOMPLETE.into());
+    }
     preserve_live_opts(home, dir, "codex", &mut book, None, false)?;
-    if read_opt(&path)? != previous {
-        return Err(CHANGED.into());
-    }
-    write_opt(&path, &fresh)?;
     let display = if label.trim().is_empty() || label.contains('@') {
         email.as_str()
     } else {
         label.trim()
     };
-    let capture_id = account_id_for_live(home, &book, "codex", display);
-    if capture_id.is_empty() {
+    let capture_id = codex_account_id(&book, &auth, display);
+    validate_codex_capture(&book, &capture_id, &auth)?;
+    if let Some(requested) = switch_id {
+        let matches = book.apps.get("codex").is_some_and(|cards| {
+            cards.iter().any(|card| {
+                card.id == requested
+                    && card.id == capture_id
+                    && (!card.label.contains('@') || card.label.eq_ignore_ascii_case(&email))
+            })
+        });
+        if !matches {
+            return Err(SWITCH_MISMATCH.into());
+        }
+    }
+    upsert_capture(
+        &mut book,
+        "codex",
+        AppAccount {
+            id: capture_id,
+            label: display.to_owned(),
+            profile: profile.to_owned(),
+            plan: codex_plan(&auth).unwrap_or_default().to_ascii_lowercase(),
+            captured_at: unix_secs(),
+            files: SessionFiles::from([("auth.json".into(), fresh.clone())]),
+            ..Default::default()
+        },
+    );
+    if read_opt(&path)? != observed {
+        return Err(CHANGED.into());
+    }
+    // Do not even briefly install a backup in the live Codex profile.
+    if is_backup {
+        save_book(dir, &book)?;
+        return Ok(sanitize_response("codex", home, &book, BACKUP_SAVED));
+    }
+    write_opt(&path, &fresh)?;
+    if let Err(error) = save_book(dir, &book) {
         if read_opt(&path)? == fresh {
             write_opt(&path, &previous)?;
         }
-        return Err(FAILED.into());
+        return Err(error);
     }
-    match app_accounts_at(home, dir, "codex", "capture", &capture_id, display, profile) {
-        Ok(value) => Ok(value),
-        Err(error) => {
-            if read_opt(&path)? == fresh {
-                write_opt(&path, &previous)?;
-            }
-            Err(error)
-        }
-    }
+    Ok(sanitize_response(
+        "codex",
+        home,
+        &book,
+        "Đã lưu phiên mã hóa Windows DPAPI. Lần sau chỉ cần bấm Chuyển.",
+    ))
 }
 
 #[test]
@@ -220,11 +273,16 @@ fn codex_login_commit_does_not_self_conflict_with_newer_vault_token() {
         &dir,
         "Default",
         "a@example.com",
-        Some(old_live),
+        Some(old_live.clone()),
         Some(new_login),
+        None,
     )
     .unwrap();
     let saved = read_book(&dir).unwrap();
+    assert_eq!(
+        read_opt(&home.join(".codex/auth.json")).unwrap(),
+        Some(old_live)
+    );
     assert_eq!(saved.apps["codex"].len(), 2);
     assert_eq!(
         saved.apps["codex"][0].files["auth.json"].as_deref(),
@@ -239,7 +297,7 @@ fn codex_session_commit_preserves_previous_and_rejects_stale_results() {
     let path = home.join(".codex/auth.json");
     let original = Some(r#"{"email":"first@example.com"}"#.to_string());
     write_opt(&path, &original).unwrap();
-    let commit = |auth| commit_session(home, home, "Default", "", original.clone(), auth);
+    let commit = |auth| commit_session(home, home, "Default", "", original.clone(), auth, None);
     assert!(commit(Some("{}".into())).is_err());
     assert_eq!(read_opt(&path).unwrap(), original);
     let fresh = Some(
@@ -255,6 +313,233 @@ fn codex_session_commit_preserves_previous_and_rejects_stale_results() {
     assert_eq!(commit(fresh).unwrap_err(), CHANGED);
     app_accounts_at(home, home, "codex", "switch", "first@example.com", "", "").unwrap();
     assert_eq!(read_opt(&path).unwrap(), original);
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use base64::Engine;
+
+    fn session(user: &str, issued: u64) -> String {
+        let claims = json!({
+            "email": format!("{user}@example.com"),
+            "iat": issued,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "shared",
+                "chatgpt_user_id": user,
+                "chatgpt_plan_type": "team"
+            }
+        });
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let jwt = format!("test.{encoded}.fixture");
+        json!({"tokens":{"account_id":"shared","id_token":jwt,"access_token":jwt,
+            "refresh_token":format!("fixture-{user}-{issued}")}})
+        .to_string()
+    }
+
+    #[test]
+    fn first_login_activates_but_adding_and_renewing_a_backup_never_writes_live() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join("store");
+        let path = home.join(".codex/auth.json");
+        let original = Some(session("a", 1));
+        let first =
+            commit_session(home, &dir, "Default", "", None, original.clone(), None).unwrap();
+        assert_eq!(first["active_id"], "a@example.com");
+        assert_eq!(read_opt(&path).unwrap(), original);
+        // Deny write and rename access so temporarily swapping and restoring also fails.
+        let guard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        for issued in [2, 3] {
+            let backup = Some(session("b", issued));
+            let result = commit_session(
+                home,
+                &dir,
+                "Profile 2",
+                "",
+                original.clone(),
+                backup.clone(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(result["active_id"], first["active_id"]);
+            assert_eq!(result["notice"], BACKUP_SAVED);
+            assert_eq!(result["list"].as_array().unwrap().len(), 2);
+            assert!(!result.to_string().contains("fixture-"));
+            let book = read_book(&dir).unwrap();
+            let saved = switch_target(&book, "codex", "b@example.com").unwrap();
+            assert_eq!(saved.profile, "Profile 2");
+            assert_eq!(saved.files["auth.json"], backup);
+            assert_eq!(saved.plan, "team");
+            assert_eq!(read_opt(&path).unwrap(), original);
+        }
+        let read = app_accounts_at(home, &dir, "codex", "read", "", "", "").unwrap();
+        assert_eq!(read["active_id"], first["active_id"]);
+        drop(guard);
+        let switched =
+            app_accounts_at(home, &dir, "codex", "switch", "b@example.com", "", "").unwrap();
+        assert_eq!(switched["active_id"], "b@example.com");
+        assert_eq!(read_opt(&path).unwrap(), Some(session("b", 3)));
+    }
+
+    #[test]
+    fn login_cannot_switch_to_a_different_card_than_the_one_requested() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join("store");
+        let path = home.join(".codex/auth.json");
+        let active = Some(session("a", 1));
+        write_opt(&path, &active).unwrap();
+        let id = "b@example.com";
+        app_accounts_at(home, &dir, "codex", "save_card", "", id, "Default").unwrap();
+        let switch = |who| {
+            commit_session(
+                home,
+                &dir,
+                "Default",
+                id,
+                active.clone(),
+                Some(session(who, 2)),
+                Some(id),
+            )
+        };
+        assert_eq!(switch("c").unwrap_err(), SWITCH_MISMATCH);
+        assert_eq!(read_opt(&path).unwrap(), active);
+        assert_eq!(switch("b").unwrap()["active_id"], id);
+        assert_eq!(read_opt(&path).unwrap(), Some(session("b", 2)));
+        let book = read_book(&dir).unwrap();
+        assert_eq!(
+            switch_target(&book, "codex", "a@example.com")
+                .unwrap()
+                .files["auth.json"],
+            active
+        );
+    }
+
+    #[test]
+    fn background_renewal_survives_login_but_an_external_switch_or_logout_aborts_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join("store");
+        let path = home.join(".codex/auth.json");
+        let renewed = Some(session("a", 2));
+        write_opt(&path, &renewed).unwrap();
+        let login = || {
+            commit_session(
+                home,
+                &dir,
+                "Default",
+                "",
+                Some(session("a", 1)),
+                Some(session("b", 3)),
+                None,
+            )
+        };
+        assert_eq!(login().unwrap()["notice"], BACKUP_SAVED);
+        assert_eq!(read_opt(&path).unwrap(), renewed);
+        let book = read_book(&dir).unwrap();
+        assert_eq!(
+            switch_target(&book, "codex", "a@example.com")
+                .unwrap()
+                .files["auth.json"],
+            renewed
+        );
+        for current in [Some(session("c", 4)), None] {
+            write_opt(&path, &current).unwrap();
+            assert_eq!(login().unwrap_err(), CHANGED);
+            assert_eq!(read_opt(&path).unwrap(), current);
+        }
+    }
+
+    #[test]
+    fn same_account_reauthentication_updates_one_card_and_rejects_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join("store");
+        let path = home.join(".codex/auth.json");
+        let active = Some(session("a", 1));
+        let fresh = Some(session("a", 2));
+        write_opt(&path, &active).unwrap();
+        let result = commit_session(
+            home,
+            &dir,
+            "Default",
+            "",
+            active.clone(),
+            fresh.clone(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(result["list"].as_array().unwrap().len(), 1);
+        assert_eq!(read_opt(&path).unwrap(), fresh);
+        assert_eq!(
+            commit_session(home, &dir, "Default", "", fresh.clone(), active, None).unwrap_err(),
+            codex_session::CHANGED
+        );
+        assert_eq!(read_opt(&path).unwrap(), fresh);
+    }
+
+    #[test]
+    fn live_api_key_is_untouched_when_adding_a_codex_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let path = home.join(".codex/auth.json");
+        let api = Some(json!({"OPENAI_API_KEY":"fixture-key"}).to_string());
+        write_opt(&path, &api).unwrap();
+        let result = commit_session(
+            home,
+            home,
+            "Default",
+            "",
+            api.clone(),
+            Some(session("b", 1)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(result["notice"], BACKUP_SAVED);
+        assert!(!result.to_string().contains("fixture-key"));
+        assert_eq!(read_opt(&path).unwrap(), api);
+    }
+
+    #[test]
+    fn incomplete_backup_or_locked_store_keeps_both_previous_sessions() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = home.join("store");
+        let path = home.join(".codex/auth.json");
+        let active = Some(session("a", 1));
+        let backup = Some(session("b", 2));
+        write_opt(&path, &active).unwrap();
+        let add = |fresh| commit_session(home, &dir, "Default", "", active.clone(), fresh, None);
+        add(backup.clone()).unwrap();
+        let mut partial = codex_session::parse(&session("b", 3)).unwrap();
+        partial["tokens"]["refresh_token"] = Value::Null;
+        assert_eq!(
+            add(Some(partial.to_string())).unwrap_err(),
+            codex_session::INCOMPLETE
+        );
+        let guard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join("sessions.dat"))
+            .unwrap();
+        assert!(add(Some(session("b", 4))).is_err());
+        drop(guard);
+        assert_eq!(read_opt(&path).unwrap(), active);
+        let book = read_book(&dir).unwrap();
+        assert_eq!(
+            switch_target(&book, "codex", "b@example.com")
+                .unwrap()
+                .files["auth.json"],
+            backup
+        );
+    }
 }
 
 #[cfg(test)]

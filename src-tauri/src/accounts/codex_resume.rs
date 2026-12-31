@@ -301,21 +301,14 @@ fn min_remaining_pct(limits: &Value) -> Option<f64> {
         .reduce(f64::min)
 }
 
-fn plan_priority(card: &AppAccount) -> u8 {
-    let raw = if !card.manual_plan.is_empty() {
-        &card.manual_plan
-    } else {
-        &card.plan
-    };
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "enterprise" => 6,
-        "team" | "business" => 5,
-        "ultra" => 4,
-        "max" | "pro" => 3,
-        "plus" | "go" => 2,
-        "free" => 1,
-        _ => 0,
-    }
+// Known future resets take precedence over missing or stale timestamps.
+fn next_reset(limits: &Value, now: u64) -> Option<u64> {
+    limits["windows"]
+        .as_array()?
+        .iter()
+        .filter_map(|window| window["reset"].as_u64())
+        .filter(|&ts| ts > now)
+        .min()
 }
 
 enum BackupScanResult {
@@ -352,14 +345,14 @@ fn is_auth_error_msg(msg: &str) -> bool {
 }
 
 fn classify_backup_scan(
-    best: Option<(f64, u8, u64, AppAccount, Value, Identity)>,
+    best: Option<(Option<u64>, Box<AppAccount>, Value, Identity)>,
     earliest_reset: Option<u64>,
     exhausted_count: usize,
     auth_errors: usize,
     io_errors: usize,
 ) -> BackupScanResult {
-    if let Some((_, _, _, card, auth, who)) = best {
-        BackupScanResult::Selected(Box::new(card), auth, who)
+    if let Some((_, card, auth, who)) = best {
+        BackupScanResult::Selected(card, auth, who)
     } else if exhausted_count > 0 && io_errors == 0 && auth_errors == 0 {
         BackupScanResult::AllExhausted { earliest_reset }
     } else if exhausted_count > 0 && (io_errors > 0 || auth_errors > 0) {
@@ -375,8 +368,7 @@ fn classify_backup_scan(
 }
 
 enum BackupProbeOutcome {
-    Available(Box<AppAccount>, Value, Identity, Box<Value>),
-    Exhausted(Option<u64>),
+    Checked(Box<AppAccount>, Value, Identity, Box<Value>),
     AuthError,
     IoError,
 }
@@ -393,9 +385,8 @@ async fn choose_best_backup(
             io_errors: 1,
         };
     };
-    let now = unix_secs();
     let mut invalid_backups = 0usize;
-    let mut candidates: Vec<(f64, u8, AppAccount)> = book
+    let candidates: Vec<_> = book
         .apps
         .get("codex")
         .into_iter()
@@ -423,26 +414,15 @@ async fn choose_best_backup(
             }
             true
         })
-        .map(|card| {
-            let pool_id = format!("oauth:codex:{}", card.id);
-            let cached = router::oauth_pool::fresh_remaining_pct(&pool_id, now).unwrap_or(50.0);
-            (cached, plan_priority(card), card.clone())
-        })
+        .cloned()
         .collect();
 
     if candidates.is_empty() {
         return classify_backup_scan(None, None, 0, invalid_backups, 0);
     }
 
-    // Sort all eligible candidates (no .take(10) cap): prefer highest cached remaining %, then plan rank.
-    candidates.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.1.cmp(&a.1))
-    });
-
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
-    let futs = candidates.into_iter().map(|(_, _, mut card)| {
+    let futs = candidates.into_iter().map(|mut card| {
         let sem = sem.clone();
         let dir = dir.to_path_buf();
         let exe = exe.to_path_buf();
@@ -492,21 +472,21 @@ async fn choose_best_backup(
             } else if let Some(rem) = min_remaining_pct(&quota) {
                 router::oauth_pool::record_oauth_quota("codex", &card.id, rem);
             }
-            if !available(&quota) {
-                let blocked_resets = quota["windows"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|w| w["used"].as_f64().is_some_and(|u| u >= 100.0))
-                    .map(|w| w["reset"].as_u64());
-                return BackupProbeOutcome::Exhausted(recovery_reset(blocked_resets, now));
-            }
-            BackupProbeOutcome::Available(Box::new(card), auth, who, Box::new(quota))
+            BackupProbeOutcome::Checked(Box::new(card), auth, who, Box::new(quota))
         }
     });
 
     let results = futures_util::future::join_all(futs).await;
-    let mut best: Option<(f64, u8, u64, AppAccount, Value, Identity)> = None;
+    // Compare all readings at one instant after the final probe returns.
+    select_backup(results, invalid_backups, unix_secs())
+}
+
+fn select_backup(
+    results: Vec<BackupProbeOutcome>,
+    invalid_backups: usize,
+    now: u64,
+) -> BackupScanResult {
+    let mut best: Option<(Option<u64>, Box<AppAccount>, Value, Identity)> = None;
     let mut earliest_reset: Option<u64> = None;
     let mut exhausted_count = 0usize;
     let mut auth_errors = invalid_backups;
@@ -516,34 +496,28 @@ async fn choose_best_backup(
         match outcome {
             BackupProbeOutcome::AuthError => auth_errors += 1,
             BackupProbeOutcome::IoError => io_errors += 1,
-            BackupProbeOutcome::Exhausted(r) => {
-                exhausted_count += 1;
-                if let Some(ts) = r {
-                    earliest_reset = Some(earliest_reset.map_or(ts, |cur| cur.min(ts)));
+            BackupProbeOutcome::Checked(card, auth, who, quota) => {
+                if available(&quota) {
+                    // join_all preserves the saved order. Keep the first match on ties,
+                    // including when no eligible account reports a future reset.
+                    let reset = next_reset(&quota, now);
+                    if best.as_ref().is_none_or(|(current, ..)| {
+                        reset.is_some_and(|at| current.is_none_or(|old| at < old))
+                    }) {
+                        best = Some((reset, card, auth, who));
+                    }
+                    continue;
                 }
-            }
-            BackupProbeOutcome::Available(card, auth, who, quota) => {
-                let rem = min_remaining_pct(&quota).unwrap_or(0.0);
-                let rank = plan_priority(&card);
-                let reset = quota["windows"]
+                exhausted_count += 1;
+                // A depleted account must wait for *all* blocking windows.
+                let blocked_resets = quota["windows"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|w| w["reset"].as_u64())
-                    .min()
-                    .unwrap_or(u64::MAX);
-                let replace = match &best {
-                    None => true,
-                    Some((b_rem, b_rank, b_reset, _, _, _)) => {
-                        (rem > *b_rem)
-                            || ((rem - *b_rem).abs() < f64::EPSILON && rank > *b_rank)
-                            || ((rem - *b_rem).abs() < f64::EPSILON
-                                && rank == *b_rank
-                                && reset < *b_reset)
-                    }
-                };
-                if replace {
-                    best = Some((rem, rank, reset, *card, auth, who));
+                    .filter(|w| w["used"].as_f64().is_some_and(|u| u >= 100.0))
+                    .map(|w| w["reset"].as_u64());
+                if let Some(ts) = recovery_reset(blocked_resets, now) {
+                    earliest_reset = Some(earliest_reset.map_or(ts, |cur| cur.min(ts)));
                 }
             }
         }
@@ -2509,6 +2483,148 @@ mod tests {
         assert!(!available(&json!({"blocked":true,"windows":[{"used":10}]})));
         assert!(!available(&json!({"windows":[{"used":100}]})));
         assert!(!available(&json!({"windows":[]})));
+    }
+
+    fn checked_backup(id: &str, plan: &str, quota: Value) -> BackupProbeOutcome {
+        let card = AppAccount {
+            id: id.into(),
+            plan: plan.into(),
+            ..Default::default()
+        };
+        let who = Identity {
+            workspace: id.into(),
+            user: id.into(),
+            email: format!("{id}@example.invalid"),
+        };
+        BackupProbeOutcome::Checked(Box::new(card), json!({"id":id}), who, Box::new(quota))
+    }
+
+    fn assert_selected(results: Vec<BackupProbeOutcome>, expected: &str) {
+        let BackupScanResult::Selected(card, auth, who) = select_backup(results, 0, 100) else {
+            panic!("expected a usable backup");
+        };
+        assert_eq!(card.id, expected);
+        assert_eq!(who.user, expected);
+        assert_eq!(auth["id"], expected);
+    }
+
+    #[test]
+    fn backup_uses_nearest_future_reset_before_remaining_quota_or_plan() {
+        // The weekly limit on the second account resets before either five-hour limit.
+        let later = || {
+            checked_backup(
+                "later",
+                "team",
+                json!({"windows":[
+                    {"used":1,"reset":500}, {"used":2,"reset":1500}
+                ]}),
+            )
+        };
+        let soon = || {
+            checked_backup(
+                "soon",
+                "free",
+                json!({"windows":[
+                    {"used":99.5,"reset":600}, {"used":91,"reset":120}
+                ]}),
+            )
+        };
+        assert_selected(vec![later(), soon()], "soon");
+        assert_selected(vec![soon(), later()], "soon");
+    }
+
+    #[test]
+    fn backup_ignores_past_or_missing_resets_when_a_future_reset_exists() {
+        assert_selected(
+            vec![
+                checked_backup("unknown", "team", json!({"windows":[{"used":0}]})),
+                checked_backup(
+                    "stale",
+                    "team",
+                    json!({"windows":[
+                        {"used":0,"reset":99}, {"used":0,"reset":100}, {"used":0,"reset":400}
+                    ]}),
+                ),
+                checked_backup(
+                    "valid",
+                    "plus",
+                    json!({"windows":[
+                        {"used":20,"reset":null}, {"used":30,"reset":300}
+                    ]}),
+                ),
+            ],
+            "valid",
+        );
+    }
+
+    #[test]
+    fn backup_ties_keep_saved_order_regardless_of_quota_or_plan() {
+        for reset in [None, Some(150)] {
+            let first = checked_backup(
+                "first",
+                "free",
+                json!({"windows":[{"used":99,"reset":reset}]}),
+            );
+            let second = checked_backup(
+                "second",
+                "team",
+                json!({"windows":[{"used":0,"reset":reset}]}),
+            );
+            assert_selected(vec![first, second], "first");
+        }
+    }
+
+    #[test]
+    fn backup_never_selects_blocked_empty_or_depleted_accounts() {
+        assert_selected(
+            vec![
+                checked_backup(
+                    "blocked",
+                    "team",
+                    json!({"blocked":true,"windows":[{"used":0,"reset":101}]}),
+                ),
+                checked_backup("empty", "team", json!({"windows":[]})),
+                checked_backup(
+                    "depleted",
+                    "team",
+                    json!({"windows":[
+                        {"used":2,"reset":103}, {"used":100,"reset":104}
+                    ]}),
+                ),
+                BackupProbeOutcome::AuthError,
+                BackupProbeOutcome::IoError,
+                checked_backup(
+                    "usable",
+                    "free",
+                    json!({"windows":[{"used":40,"reset":null}]}),
+                ),
+            ],
+            "usable",
+        );
+    }
+
+    #[test]
+    fn exhausted_backups_wait_until_one_account_has_all_windows_available() {
+        let result = select_backup(
+            vec![
+                checked_backup(
+                    "one",
+                    "team",
+                    json!({"windows":[
+                        {"used":100,"reset":110}, {"used":100,"reset":400}
+                    ]}),
+                ),
+                checked_backup("two", "team", json!({"windows":[{"used":100,"reset":300}]})),
+            ],
+            0,
+            100,
+        );
+        assert!(matches!(
+            result,
+            BackupScanResult::AllExhausted {
+                earliest_reset: Some(300)
+            }
+        ));
     }
 
     #[test]
