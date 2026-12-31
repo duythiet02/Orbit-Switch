@@ -239,7 +239,7 @@ pub async fn codex_quota(id: String) -> R<Value> {
             .and_then(|a| a.files.get("auth.json"))
             .and_then(Option::as_deref)
             .ok_or(EXPIRED)?;
-        let saved: Value = serde_json::from_str(raw).map_err(|_| EXPIRED)?;
+        let saved = codex_session::parse(raw)?;
         Ok(match home {
             Some(ref h) => router::oauth_pool::merge_codex_live(h, &saved),
             None => saved,
@@ -247,25 +247,11 @@ pub async fn codex_quota(id: String) -> R<Value> {
     })
     .await
     .map_err(|_| FAILED)??;
-    if auth["tokens"]["access_token"]
-        .as_str()
-        .and_then(jwt_claims)
-        .and_then(|c| c["exp"].as_u64())
-        .is_some_and(|exp| exp <= unix_secs().saturating_add(120))
-        && auth["tokens"]["refresh_token"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-    {
-        if let Ok(http) = refresh_http() {
-            if let Ok((new_access, new_acct)) =
-                router::oauth_pool::ensure_fresh_codex_token(http, &dir, &id, &auth).await
-            {
-                if let Some(tokens) = auth.get_mut("tokens").and_then(Value::as_object_mut) {
-                    tokens.insert("access_token".into(), json!(new_access));
-                    tokens.insert("account_id".into(), json!(new_acct));
-                }
-            }
-        }
+    if codex_session::expires_soon(&auth) {
+        let (access, acct) =
+            router::oauth_pool::ensure_fresh_codex_token(refresh_http()?, &dir, &id, &auth).await?;
+        auth["tokens"]["access_token"] = json!(access);
+        auth["tokens"]["account_id"] = json!(acct);
     }
     let res = read_limits(&dir, &auth).await?;
     if let Some(plan) = res["plan"].as_str().map(str::to_owned) {

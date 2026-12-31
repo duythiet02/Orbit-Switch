@@ -738,6 +738,10 @@ fn main() {
     let builder = builder.any_thread();
     builder
         .manage(router::RouterManager::new())
+        .setup(|_| {
+            accounts::codex_session::watch_saved_sessions();
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {

@@ -8,6 +8,7 @@ mod codex_install;
 mod codex_login;
 pub mod codex_quota;
 pub mod codex_resume;
+pub(crate) mod codex_session;
 pub mod provider_quota;
 use std::{
     collections::BTreeMap,
@@ -541,33 +542,53 @@ fn codex_last_refresh_secs(auth: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-/// Returns true only when `candidate` is strictly newer than `existing`.
-/// Compares JWT `exp` first, then `last_refresh` (handles same-`exp` rotated refresh tokens),
-/// and finally presence of `refresh_token` when timestamps tie.
+pub(crate) fn codex_renewable(auth: &Value) -> bool {
+    auth["tokens"]["refresh_token"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+// Rotation order and lifetime are independent. A shorter-lived token may have
+// been issued later. Never replace a renewable session with a partial snapshot.
 pub(crate) fn codex_auth_is_newer(candidate: &Value, existing: &Value) -> bool {
-    let cand_exp = candidate["tokens"]["access_token"]
-        .as_str()
-        .and_then(jwt_exp_secs)
-        .unwrap_or(0);
-    let exist_exp = existing["tokens"]["access_token"]
-        .as_str()
-        .and_then(jwt_exp_secs)
-        .unwrap_or(0);
-    if cand_exp != exist_exp {
-        return cand_exp > exist_exp;
+    let cand_rt = codex_renewable(candidate);
+    let exist_rt = codex_renewable(existing);
+    if exist_rt && (!cand_rt || !codex_auth_valid(candidate)) {
+        return false;
     }
-    let cand_lr = codex_last_refresh_secs(candidate);
-    let exist_lr = codex_last_refresh_secs(existing);
-    if cand_lr != exist_lr {
-        return cand_lr > exist_lr;
+    let issued = |auth: &Value| {
+        auth["tokens"]["access_token"]
+            .as_str()
+            .and_then(jwt_claims)
+            .and_then(|claims| claims["iat"].as_u64())
+            .unwrap_or_default()
+    };
+    for (a, b) in [
+        (issued(candidate), issued(existing)),
+        (
+            codex_last_refresh_secs(candidate),
+            codex_last_refresh_secs(existing),
+        ),
+    ] {
+        if a > 0 && b > 0 && a != b {
+            return a > b;
+        }
     }
-    let cand_rt = candidate["tokens"]["refresh_token"]
-        .as_str()
-        .is_some_and(|s| !s.is_empty());
-    let exist_rt = existing["tokens"]["refresh_token"]
-        .as_str()
-        .is_some_and(|s| !s.is_empty());
-    cand_rt && !exist_rt
+    let expiry = |auth: &Value| {
+        auth["tokens"]["access_token"]
+            .as_str()
+            .and_then(jwt_exp_secs)
+            .unwrap_or_default()
+    };
+    (
+        expiry(candidate),
+        codex_last_refresh_secs(candidate),
+        cand_rt,
+    ) > (
+        expiry(existing),
+        codex_last_refresh_secs(existing),
+        exist_rt,
+    )
 }
 
 pub(crate) fn gemini_auth_is_newer(candidate: &Value, existing: &Value) -> bool {
@@ -1472,6 +1493,9 @@ pub(super) fn preserve_live_opts(
                     if !codex_auth_is_newer(&live_v, &exist_v) {
                         if heal_live && codex_auth_is_newer(&exist_v, &live_v) {
                             // Vault has a strictly fresher token (e.g. live sync failed after router refresh).
+                            if read_opt(&home.join(".codex/auth.json"))? != observed {
+                                return Err(CODEX_MISMATCH.into());
+                            }
                             write_opt(&home.join(".codex/auth.json"), &Some(er.to_owned()))?;
                             if current.sync_pending {
                                 current.sync_pending = false;
@@ -1553,7 +1577,9 @@ pub fn app_accounts_at(
                 notice = "Đã lưu phiên mới. Orbit sẽ thử đồng bộ lại khi đọc danh sách tài khoản."
                     .into();
             } else if supports_snapshot(app) {
-                preserve_live(home, dir, app, &mut book, None)?;
+                // Codex owns its live auth file. Reading the list can update the
+                // vault, but must not roll back a newer Desktop sign-in.
+                preserve_live_opts(home, dir, app, &mut book, None, app != "codex")?;
             }
         }
         "set_plan" => {
@@ -1630,6 +1656,24 @@ pub fn app_accounts_at(
                     .ok_or(CODEX_MISMATCH)?;
                 let live = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
                     .map_err(|_| CODEX_MISMATCH)?;
+                if let Some(saved) = book
+                    .apps
+                    .get(app)
+                    .and_then(|items| items.iter().find(|c| c.id == key))
+                    .and_then(|c| codex_session::snapshot(c).ok())
+                {
+                    if codex_same_identity(&saved, &live)
+                        && codex_auth_is_newer(&saved, &live)
+                        && codex_renewable(&live)
+                    {
+                        return Err(codex_session::CHANGED.into());
+                    }
+                    if codex_renewable(&saved)
+                        && (!codex_renewable(&live) || !codex_auth_valid(&live))
+                    {
+                        return Err(codex_session::INCOMPLETE.into());
+                    }
+                }
                 if key.is_empty()
                     || Some(raw) != observed.as_ref()
                     || read_opt(&home.join(".codex/auth.json"))? != observed
@@ -1677,7 +1721,29 @@ pub fn app_accounts_at(
         "switch" => {
             let target = switch_target(&book, app, id)?.clone();
             let (previous, oauth) = capture_files(home, app)?;
-            preserve_live(home, dir, app, &mut book, Some(&target.id))?;
+            if app == "codex" {
+                let path = home.join(".codex/auth.json");
+                let live = previous.get("auth.json").and_then(Option::as_deref);
+                if let Some(raw) = live {
+                    let active = codex_session::parse(raw)?;
+                    if codex_card_matches(&target, &active)
+                        && codex_auth_valid(&active)
+                        && account_id_for_live(home, &book, app, &target.label) == target.id
+                    {
+                        let saved = codex_session::snapshot(&target)?;
+                        if !codex_auth_is_newer(&saved, &active) {
+                            preserve_live_opts(home, dir, app, &mut book, None, false)?;
+                            return Ok(sanitize_response(app, home, &book, ""));
+                        }
+                    }
+                }
+                preserve_live_opts(home, dir, app, &mut book, Some(&target.id), false)?;
+                if read_opt(&path)?.as_deref() != live {
+                    return Err(CODEX_MISMATCH.into());
+                }
+            } else {
+                preserve_live(home, dir, app, &mut book, Some(&target.id))?;
+            }
             if let Err(error) =
                 restore_files(home, app, &target.files, &target.claude_oauth_account)
             {
@@ -2721,12 +2787,22 @@ pub async fn app_accounts(
     if !profile.is_empty() && matches!(op.as_str(), "save_card" | "capture") {
         google::check_profile(&profile)?;
     }
-    // Manual switches validate the target inside the session lock. Auto Resume
-    // owns its separate idle checks, countdown and desktop lifecycle.
+    let prepared = if app == "codex" && op == "switch" {
+        Some(codex_session::prepare_switch(&dir, &id).await?)
+    } else {
+        None
+    };
+    // Auto Resume owns its separate idle checks, countdown and Desktop lifecycle.
     let lock = desktop::lock_change()?;
     tauri::async_runtime::spawn_blocking(move || {
         let _lock = lock;
         let _guard = session_guard(&dir)?;
+        if let Some(auth) = prepared {
+            let book = read_book(&dir)?;
+            if codex_session::snapshot(switch_target(&book, "codex", &id)?)? != auth {
+                return Err(codex_session::CHANGED.into());
+            }
+        }
         app_accounts_at(&home, &dir, &app, &op, &id, &label, &profile)
     })
     .await
@@ -3222,4 +3298,116 @@ fn resume_scanners_prioritize_active_and_filter_noise() {
     assert_eq!(oc_items[0].id, "ses-busy");
     assert!(oc_items[0].active);
     assert_eq!(oc_items[0].path, r"D:\OC\B");
+}
+
+#[cfg(test)]
+pub(crate) mod session_continuity {
+    use super::*;
+    use base64::Engine;
+    pub(crate) fn sample(exp: u64, updated: &str, refresh: &str) -> Value {
+        let info = json!({"email":"example@example.com","exp":exp,"https://api.openai.com/auth":{"chatgpt_user_id":"u1","chatgpt_account_id":"w1"}});
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(info.to_string());
+        let jwt = format!("test.{payload}.fixture");
+        json!({"last_refresh":updated,"tokens":{"id_token":jwt,"access_token":jwt,"account_id":"w1","refresh_token":refresh}})
+    }
+    pub(crate) fn setup(
+        saved: &Value,
+        live: &Value,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let dir = temp.path().join("OrbitDirect");
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        let path = home.join(".codex/auth.json");
+        fs::write(&path, saved.to_string()).unwrap();
+        let mut book = AppAccountBook::default();
+        preserve_live(&home, &dir, "codex", &mut book, None).unwrap();
+        let id = book.apps["codex"][0].id.clone();
+        fs::write(path, live.to_string()).unwrap();
+        (temp, home, dir, id)
+    }
+    pub(crate) fn check_vault(dir: &Path, expected: &Value) {
+        let b = read_book(dir).unwrap();
+        let v: Value =
+            serde_json::from_str(b.apps["codex"][0].files["auth.json"].as_deref().unwrap())
+                .unwrap();
+        assert!(
+            v == *expected,
+            "Saved credentials were replaced or not updated"
+        );
+    }
+    #[test]
+    fn reading_cards_keeps_newer_rotation_with_shorter_lifetime() {
+        let old = sample(2_000_000_000, "2026-01-01T00:00:00Z", "old");
+        let live = sample(1_999_999_000, "2026-01-02T00:00:00Z", "new");
+        let (_tmp, home, dir, _) = setup(&old, &live);
+        app_accounts_at(&home, &dir, "codex", "read", "", "", "").unwrap();
+        assert!(
+            codex_session::parse(&fs::read_to_string(home.join(".codex/auth.json")).unwrap())
+                .unwrap()
+                == live,
+            "Reading cards rolled the desktop session back"
+        );
+        check_vault(&dir, &live);
+    }
+    #[test]
+    fn refreshing_same_selected_card_cannot_downgrade_desktop() {
+        let old = sample(100, "2026-01-01T00:00:00Z", "old");
+        let live = sample(500, "2026-01-02T00:00:00Z", "new");
+        let (_tmp, home, dir, id) = setup(&old, &live);
+        app_accounts_at(&home, &dir, "codex", "switch", &id, "", "").unwrap();
+        assert!(
+            codex_session::parse(&fs::read_to_string(home.join(".codex/auth.json")).unwrap())
+                .unwrap()
+                == live,
+            "Switch replaced the fresh desktop session"
+        );
+        check_vault(&dir, &live);
+    }
+    #[test]
+    fn temporary_access_only_state_does_not_destroy_renewable_session() {
+        let saved = sample(100, "2026-01-01T00:00:00Z", "original");
+        let live = sample(500, "2026-01-02T00:00:00Z", "");
+        let (_tmp, home, dir, _) = setup(&saved, &live);
+        app_accounts_at(&home, &dir, "codex", "read", "", "", "").unwrap();
+        check_vault(&dir, &saved);
+        assert!(
+            codex_session::parse(&fs::read_to_string(home.join(".codex/auth.json")).unwrap())
+                .unwrap()
+                == live
+        );
+    }
+
+    #[test]
+    fn mirror_only_follows_existing_account_and_preserves_logouts() {
+        let saved = sample(100, "2026-01-01T00:00:00Z", "old");
+        let live = sample(500, "2026-01-02T00:00:00Z", "new");
+        let (_tmp, home, dir, _) = setup(&saved, &live);
+        let path = home.join(".codex/auth.json");
+        let lock = session_guard(&dir).unwrap();
+        assert!(codex_session::mirror(&home, &dir).is_err());
+        check_vault(&dir, &saved);
+        drop(lock);
+        codex_session::mirror(&home, &dir).unwrap();
+        check_vault(&dir, &live);
+        let ciphertext = fs::read(dir.join("sessions.dat")).unwrap();
+        let mut other = sample(600, "2026-01-03T00:00:00Z", "other");
+        other["tokens"]["account_id"] = json!("unrelated");
+        fs::write(&path, other.to_string()).unwrap();
+        codex_session::mirror(&home, &dir).unwrap();
+        fs::remove_file(&path).unwrap();
+        codex_session::mirror(&home, &dir).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read(dir.join("sessions.dat")).unwrap(), ciphertext);
+        check_vault(&dir, &live);
+    }
+
+    #[test]
+    fn explicit_capture_refuses_to_erase_renewable_credentials() {
+        let saved = sample(100, "2026-01-01T00:00:00Z", "old");
+        let partial = sample(500, "2026-01-02T00:00:00Z", "");
+        let (_tmp, home, dir, id) = setup(&saved, &partial);
+        assert!(app_accounts_at(&home, &dir, "codex", "capture", &id, "", "").is_err());
+        check_vault(&dir, &saved);
+    }
 }

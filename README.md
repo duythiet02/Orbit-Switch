@@ -7,8 +7,8 @@
     <a href="https://github.com/duythiet02/Orbit-Switch/stargazers"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/stars.svg" height="32" alt="GitHub stars"></a>
     <a href="https://github.com/duythiet02/Orbit-Switch/forks"><img src="https://raw.githubusercontent.com/duythiet02/Orbit-Switch/badges/forks.svg" height="32" alt="GitHub forks"></a>
   </p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.11/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
-  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.11">v0.6.11 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.12/Orbit.exe"><img src="docs/images/download.svg" width="276" alt="Download Orbit.exe for Windows x64"></a></p>
+  <p><a href="https://github.com/duythiet02/Orbit-Switch/releases/tag/v0.6.12">v0.6.12 release notes</a> · Windows 10/11 x64 · English &amp; Vietnamese · <a href="LICENSE">GPL-3.0</a></p>
   <p><a href="https://duythiet02.github.io/Orbit-Switch/">Website</a> · <a href="docs/images/tour.gif">Screenshot tour</a></p>
 </div>
 
@@ -18,13 +18,21 @@
 
 ## Get started
 
-1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.11/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
+1. [Download Orbit.exe](https://github.com/duythiet02/Orbit-Switch/releases/download/v0.6.12/Orbit.exe) and run it on Windows with the Microsoft Edge WebView2 Runtime installed. No Orbit installer is required.
 2. Select an app in the sidebar. Use **Accounts** to manage sign-ins or **Add API** to configure a provider.
 3. Choose a compatible connection and select **Apply**. For automatic failover, start **Local Router** and add a fallback step.
 
 Orbit opens in English by default. Choose Vietnamese under **Settings & backup** to switch languages. Orbit remembers your choice.
 
-### New in v0.6.11 · Codex Desktop recovery
+### New in v0.6.12 · Safer Codex sign-ins
+
+- **Keep saved sessions current.** While Orbit runs, it checks the default Codex session file every 15 seconds. When Codex renews a session, Orbit updates the encrypted copy for the matching account and workspace, even with the Accounts panel closed.
+- **Protect newer sign-ins.** Opening the account list or selecting the active account no longer replaces a newer session just because an older one expires later. Incomplete updates leave the saved session intact.
+- **Avoid competing renewals.** Quota checks and Local Router coordinate refreshes. Orbit lets a running Codex client manage its active session and checks a backup that is close to expiry before switching.
+
+Signing out of Codex leaves the saved card in Orbit. Orbit does not sign you back in automatically. If OpenAI rejects a renewal, sign in again for that account. [How saved sessions work](docs/ACCOUNT-TOOLS.md#codex-sessions)
+
+### Codex Desktop recovery
 
 - **Desktop detection.** Orbit recognizes configuration flags before the app-server command and checks the execution helper against its parent process, executable and Windows session.
 - **Wait for other work.** Continuous monitoring keeps the failed turn pending while another task, queued message or independent CLI is active. Orbit shows the reason and checks the same turn again before starting the countdown.
@@ -54,7 +62,7 @@ Continuing a conversation with a backup account shares its context with that acc
 
 **Antigravity setup** — Sign in to Antigravity with your linked Chrome profile. If Orbit cannot find the CLI, it downloads the Windows x64 binary directly from Google (about 320 MB), verifies its SHA-512 digest, and continues automatically. Switching to a saved session also triggers setup if needed.
 
-**Upgrading to v0.6.11** — On v0.6.6–v0.6.10, approve the update and Orbit will restart automatically. On v0.6.2–v0.6.5, click the version in the sidebar, select **Update Orbit**, then close and reopen Orbit manually. On v0.6.1 or earlier, download the executable above. Orbit checks GitHub at startup and every six hours, waits for your approval and verifies the SHA-256 digest before installing. Optional Authenticode signature enforcement can be enabled at build time with `ORBIT_REQUIRE_SIGNED_UPDATES=1`.
+**Upgrading to v0.6.12** — On v0.6.6–v0.6.11, approve the update and Orbit will restart automatically. On v0.6.2–v0.6.5, click the version in the sidebar, select **Update Orbit**, then close and reopen Orbit manually. On v0.6.1 or earlier, download the executable above. Orbit checks GitHub at startup and every six hours, waits for your approval and verifies the SHA-256 digest before installing. Optional Authenticode signature enforcement can be enabled at build time with `ORBIT_REQUIRE_SIGNED_UPDATES=1`.
 
 <details>
 <summary>Verify the unsigned Windows executable</summary>
@@ -67,7 +75,7 @@ Run this command in PowerShell from the download folder and compare the result w
 (Get-FileHash .\Orbit.exe -Algorithm SHA256).Hash
 ```
 
-`32339C2E2F8F87BB76B151376A6C334CE834BE0AC0B5AB19B5ADCC36A3027527`
+`905EC676F506AEDBF1EFB180214508FEE6F171747C66563BB0D6F08B94D1782A`
 
 </details>
 
@@ -143,6 +151,7 @@ powershell.exe -NoProfile -File .\package.ps1
 powershell.exe -NoProfile -File .\smoke.ps1 -Build release
 powershell.exe -NoProfile -File .\login-smoke.ps1 -Build release
 powershell.exe -NoProfile -File .\accounts-smoke.ps1 -Build release
+powershell.exe -NoProfile -File .\accounts-smoke.ps1 -Build release -SessionRotation
 ```
 
 Use <code>package.ps1 -Stage</code> to package into <code>src-tauri/target/package</code> while your existing copy runs. To sign a release, set <code>ORBIT_SIGN_CERT_SHA1</code> to the thumbprint of your trusted code-signing certificate in the current user's Personal store. Windows SDK SignTool signs with SHA-256 and requests a timestamp. Packaging stops on certificate, timestamp, or signature failure. Keep private keys outside the repository.

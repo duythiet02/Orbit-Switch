@@ -457,28 +457,24 @@ async fn choose_best_backup(
             else {
                 return BackupProbeOutcome::AuthError;
             };
-            if auth["tokens"]["access_token"]
-                .as_str()
-                .and_then(jwt_claims)
-                .and_then(|c| c["exp"].as_u64())
-                .is_some_and(|exp| exp <= unix_secs().saturating_add(120))
-                && auth["tokens"]["refresh_token"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty())
-            {
-                if let Ok(http) = codex_quota::refresh_http() {
-                    if router::oauth_pool::ensure_fresh_codex_token(http, &dir, &card.id, &auth)
-                        .await
-                        .is_ok()
-                    {
-                        if let Ok((fresh_card, fresh_auth, _)) = target(&dir, &card.id) {
-                            card = fresh_card;
-                            auth = fresh_auth;
-                        }
+            if codex_session::expires_soon(&auth) {
+                let Ok(http) = codex_quota::refresh_http() else {
+                    return BackupProbeOutcome::IoError;
+                };
+                if let Err(reason) =
+                    router::oauth_pool::ensure_fresh_codex_token(http, &dir, &card.id, &auth).await
+                {
+                    return if codex_session::requires_sign_in(&reason) {
+                        BackupProbeOutcome::AuthError
                     } else {
-                        return BackupProbeOutcome::AuthError;
-                    }
+                        BackupProbeOutcome::IoError
+                    };
                 }
+                let Ok((fresh_card, fresh_auth, _)) = target(&dir, &card.id) else {
+                    return BackupProbeOutcome::IoError;
+                };
+                card = fresh_card;
+                auth = fresh_auth;
             }
             let Ok(who) = identity(&auth) else {
                 return BackupProbeOutcome::AuthError;
@@ -1902,8 +1898,9 @@ impl Plan {
                 }
             }
         } else {
+            let prepared = codex_session::prepare_switch(&self.dir, &self.id).await?;
             let (card, auth, who) = target(&self.dir, &self.id)?;
-            if self.to.as_ref().is_some_and(|expected| expected != &who) {
+            if prepared != auth || self.to.as_ref().is_some_and(|expected| expected != &who) {
                 return Err(CHANGED.into());
             }
             let quota = codex_quota::desktop_limits(&cur_desktop.exe, &self.dir, &auth).await?;
@@ -1992,12 +1989,13 @@ impl Plan {
             ClaimGuard::acquire(&self.dir, &self.home, thread_id, turn, manual_override)?;
         let parent = self.home.parent().ok_or(HISTORY)?;
         let pre_close_auth = read_opt(&self.home.join("auth.json")).ok().flatten();
-        preserve_live(
+        preserve_live_opts(
             parent,
             &self.dir,
             "codex",
             &mut read_book(&self.dir)?,
             Some(&card.id),
+            false,
         )?;
         set_phase(self.generation, "restarting");
         platform::close(&cur_desktop, || {
@@ -2050,7 +2048,10 @@ impl Plan {
             }
             history::clear_to_exit(&self.home, thread_id, turn, allow_stale)?;
             let mut book = read_book(&self.dir)?;
-            preserve_live(parent, &self.dir, "codex", &mut book, Some(&card.id))?;
+            preserve_live_opts(parent, &self.dir, "codex", &mut book, Some(&card.id), false)?;
+            if read_opt(&self.home.join("auth.json"))? != previous_auth {
+                return Err(CHANGED.into());
+            }
             // Mark `swapping` before modifying disk, and `swapped` strictly AFTER `restore_files` succeeds (BUG-07).
             claim_guard.mark_stage_swapping()?;
             if let Err(err) = restore_files(parent, "codex", &card.files, &None) {

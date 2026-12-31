@@ -2274,17 +2274,26 @@ async fn handle_request(state: Arc<RuntimeState>, req: Request<Incoming>) -> Res
                                 }
                             }
                             Err(msg) => {
-                                last_status = 401;
+                                let (status, kind, error_type) =
+                                    if accounts::codex_session::requires_sign_in(&msg) {
+                                        (
+                                            401,
+                                            oauth_pool::RateLimitKind::AuthFailed,
+                                            "authentication_error",
+                                        )
+                                    } else {
+                                        (
+                                            503,
+                                            oauth_pool::RateLimitKind::ServerError,
+                                            "temporarily_unavailable",
+                                        )
+                                    };
+                                last_status = status;
                                 last_error = msg.clone();
-                                candidate_failed = Some((
-                                    401,
-                                    oauth_pool::RateLimitKind::AuthFailed,
-                                    msg.clone(),
-                                    None,
-                                ));
+                                candidate_failed = Some((status, kind, msg.clone(), None));
                                 match decide_failover(
-                                    401,
-                                    oauth_pool::RateLimitKind::AuthFailed,
+                                    status,
+                                    kind,
                                     oauth_app,
                                     try_idx,
                                     tries,
@@ -2302,17 +2311,14 @@ async fn handle_request(state: Arc<RuntimeState>, req: Request<Incoming>) -> Res
                                         break;
                                     }
                                     _ => {
-                                        trip_circuit(
-                                            &state,
-                                            cand.id(),
-                                            401,
-                                            oauth_pool::RateLimitKind::AuthFailed,
-                                            &msg,
-                                            None,
-                                        );
+                                        trip_circuit(&state, cand.id(), status, kind, &msg, None);
                                         return json_resp(
-                                            StatusCode::UNAUTHORIZED,
-                                            json!({"error": {"message": msg, "type": "authentication_error"}}),
+                                            if status == 401 {
+                                                StatusCode::UNAUTHORIZED
+                                            } else {
+                                                StatusCode::SERVICE_UNAVAILABLE
+                                            },
+                                            json!({"error": {"message": msg, "type": error_type}}),
                                         );
                                     }
                                 }

@@ -1,6 +1,6 @@
-param([string]$Build='release',[switch]$Lifecycle,[switch]$DesktopLogin,[switch]$Tools,[switch]$RefreshTest,[switch]$Repair,[switch]$Dashboard,[switch]$WebOnly,[switch]$CodexWeb)
+param([string]$Build='release',[switch]$Lifecycle,[switch]$DesktopLogin,[switch]$Tools,[switch]$RefreshTest,[switch]$Repair,[switch]$Dashboard,[switch]$WebOnly,[switch]$CodexWeb,[switch]$SessionRotation)
 if($CodexWeb){$WebOnly=$true}
-$scenarioCount=(@($Lifecycle,$DesktopLogin,$Tools,$RefreshTest,$Repair,$Dashboard,$WebOnly) | Where-Object {$_}).Count
+$scenarioCount=(@($Lifecycle,$DesktopLogin,$Tools,$RefreshTest,$Repair,$Dashboard,$WebOnly,$SessionRotation) | Where-Object {$_}).Count
 if($scenarioCount -gt 1){throw "Run each scenario separately"}
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
@@ -128,6 +128,21 @@ if($Tools -or $Repair){
  }
 }
 $book='{"apps":{"claude":[{"id":"a","label":"claude@example.com","profile":"Default"},{"id":"b","label":"different@example.com","profile":"Default"}]}}'
+if($SessionRotation){
+ $authPath=Join-Path $base '.codex\auth.json'
+ $storePath=Join-Path $base 'OrbitDirect\sessions.dat'
+ function New-TestCodexSession([int]$age,[int]$lifetime,[string]$marker){
+  $utc=[DateTimeOffset]::UtcNow.AddHours(-$age)
+  $claims=@{email='quota@example.com';exp=[DateTimeOffset]::UtcNow.AddHours($lifetime).ToUnixTimeSeconds();'https://api.openai.com/auth'=@{chatgpt_account_id='test-space';chatgpt_user_id='test-user'}}|ConvertTo-Json -Compress
+  $encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($claims)).TrimEnd('=').Replace('+','-').Replace('/','_')
+  $jwt="test.$encoded.fixture"
+  @{last_refresh=$utc.ToString('o');tokens=@{account_id='test-space';id_token=$jwt;access_token=$jwt;refresh_token=$marker}}|ConvertTo-Json -Depth 5 -Compress
+ }
+ $original=New-TestCodexSession 48 24 'fixture-before'
+ $rotated=New-TestCodexSession 0 6 'fixture-after'
+ [IO.File]::WriteAllText($authPath,$original)
+ $book=@{apps=@{codex=@(@{id='test-session';label='quota@example.com';files=@{'auth.json'=$original}})}}|ConvertTo-Json -Depth 8 -Compress
+}
 if($Dashboard){
  $sample=$book|ConvertFrom-Json
  $sample.apps | Add-Member -MemberType NoteProperty -Name codex -Value @(
@@ -279,6 +294,27 @@ function Close-TestBrowser {
  if($names.Count -ne 1){throw ('Expected only the main window, got: ' + ($names -join ' | '))}
  Write-Host "Single window: $($names[0])"
  (Find '^Google accounts$').Current.Name
+ if($SessionRotation){
+  if($info.EnvironmentVariables['USERPROFILE'] -ne $base -or $info.EnvironmentVariables['ORBIT_NO_WINCRED'] -ne '1'){throw 'Unexpected environment'}
+  function Read-TestCodexBackup {
+   $bytes=[IO.File]::ReadAllBytes($storePath)
+   $payload=[Security.Cryptography.ProtectedData]::Unprotect($bytes,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)
+   $data=[Text.Encoding]::UTF8.GetString($payload)|ConvertFrom-Json
+   $data.apps.codex[0].files.'auth.json'
+  }
+  if((Read-TestCodexBackup) -ne $original){throw 'Unexpected initial Codex session'}
+  [IO.File]::WriteAllText($authPath,$rotated)
+  $timer.Restart()
+  while((Read-TestCodexBackup) -ne $rotated -and $timer.Elapsed.TotalSeconds -lt 35){Start-Sleep -Milliseconds 300}
+  if((Read-TestCodexBackup) -ne $rotated){throw 'No background backup after rotation'}
+  if([IO.File]::ReadAllText($authPath) -ne $rotated){throw 'Unexpected write to active Codex session'}
+  if([Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($storePath)).Contains('fixture-after')){throw 'Plaintext session data'}
+  Remove-Item -LiteralPath $authPath
+  Start-Sleep -Seconds 17
+  if((Test-Path -LiteralPath $authPath) -or (Read-TestCodexBackup) -ne $rotated){throw 'Sign-out or saved session was not preserved'}
+  'Codex session rotation, encrypted background capture and explicit sign-out OK'
+  return
+ }
  if($Repair){
   (Find 'encrypted recovery index' 8).Current.Name
   Click '^Restore the account list' 1

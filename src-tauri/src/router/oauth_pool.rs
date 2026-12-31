@@ -2,12 +2,14 @@
 //! upstream protocol builders (Codex ChatGPT & Gemini Cloud Code Assist), and
 //! pre-commit SSE stream peeking for zero-interruption failover in Local Router.
 use super::*;
+use crate::accounts::codex_session as session;
 use bytes::BytesMut;
 use futures_util::stream::BoxStream;
 use std::pin::Pin;
 use std::sync::LazyLock;
 
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+#[cfg(not(test))]
 const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const CODEX_COMPACT_URL: &str = "https://chatgpt.com/backend-api/codex/responses/compact";
@@ -139,7 +141,7 @@ pub fn format_rfc3339_utc(secs: u64) -> String {
 /// Pure-Rust RFC3339 parser supporting `YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`.
 pub fn parse_rfc3339_unix_secs(s: &str) -> Option<u64> {
     let s = s.trim();
-    if s.len() < 20 {
+    if s.len() < 20 || !s.is_ascii() {
         return None;
     }
     let b = s.as_bytes();
@@ -762,6 +764,18 @@ fn persist_refreshed_auth(
         }
     }
     let _guard = guard.ok_or("Không thể khóa kho phiên để lưu token mới.")?;
+    persist_locked(dir, home, app, account_id, file_key, new_auth)
+}
+
+// The caller must hold sessions.lock through the entire read/modify/write.
+fn persist_locked(
+    dir: &Path,
+    home: Option<&Path>,
+    app: &str,
+    account_id: &str,
+    file_key: &str,
+    new_auth: &Value,
+) -> R<PersistOutcome> {
     let mut book = accounts::read_book(dir)?;
     let card = book
         .apps
@@ -792,7 +806,7 @@ fn persist_refreshed_auth(
     let serialized = serde_json::to_string_pretty(new_auth)
         .map_err(|_| "Không thể tuần tự hóa dữ liệu phiên mới.")?;
     card.files.insert(file_key.to_owned(), Some(serialized));
-    card.sync_pending = true;
+    card.sync_pending = app != "codex" || home.is_some();
     accounts::save_book(dir, &book)?;
     if let Some(home) = home {
         retry_pending_sync(home, dir, app, &mut book)?;
@@ -806,116 +820,243 @@ fn persist_refreshed_auth(
     Ok(PersistOutcome::SavedAndSynced)
 }
 
-/// Returns `(access_token, chatgpt_account_id)` refreshing single-flight if expiring within 120s.
+fn latest_codex_auth(home: &Path, dir: &Path, id: &str, original: &Value) -> R<(Value, bool)> {
+    let book = accounts::read_book(dir).map_err(|_| session::RETRY)?;
+    let card = book
+        .apps
+        .get("codex")
+        .and_then(|cards| cards.iter().find(|c| c.id == id))
+        .ok_or(session::CHANGED)?;
+    let saved = session::snapshot(card)?;
+    if !accounts::codex_auth_valid(&saved) {
+        return Err(session::INCOMPLETE.into());
+    }
+    if saved != *original && !accounts::codex_same_identity(&saved, original) {
+        return Err(session::CHANGED.into());
+    }
+    let Some(text) =
+        accounts::read_opt(&home.join(".codex/auth.json")).map_err(|_| session::RETRY)?
+    else {
+        return Ok((saved, false));
+    };
+    let live = session::parse(&text)?;
+    if live == saved || accounts::codex_same_identity(&saved, &live) {
+        if !accounts::codex_auth_valid(&live) {
+            return Err(session::INCOMPLETE.into());
+        }
+        return Ok((
+            if accounts::codex_auth_is_newer(&live, &saved) {
+                live
+            } else {
+                saved
+            },
+            true,
+        ));
+    }
+    // Two members of one workspace may use different accounts. Require
+    // distinct user IDs before treating them as separate token owners.
+    if live["tokens"].is_object() {
+        let (workspace, live_user, _) =
+            accounts::codex_identity_parts(&live).ok_or(session::CHANGED)?;
+        let (saved_workspace, saved_user, _) =
+            accounts::codex_identity_parts(&saved).ok_or(session::CHANGED)?;
+        let distinct = matches!((live_user, saved_user), (Some(a), Some(b)) if a != b);
+        if (workspace == saved_workspace && !distinct)
+            || (accounts::codex_renewable(&saved)
+                && live["tokens"]["refresh_token"] == saved["tokens"]["refresh_token"])
+        {
+            return Err(session::CHANGED.into());
+        }
+    }
+    Ok((saved, false))
+}
+
+fn codex_pair(auth: &Value) -> R<(String, String)> {
+    if !accounts::codex_auth_valid(auth)
+        || accounts::classify_codex_identity(auth) == accounts::CodexIdentity::Conflict
+    {
+        return Err(session::INCOMPLETE.into());
+    }
+    let t = &auth["tokens"];
+    Ok((
+        t["access_token"]
+            .as_str()
+            .ok_or(session::INCOMPLETE)?
+            .to_owned(),
+        t["account_id"]
+            .as_str()
+            .ok_or(session::INCOMPLETE)?
+            .to_owned(),
+    ))
+}
+
+fn refresh_failure(status: u16, body: &Value) -> &'static str {
+    let code = body["error"]["code"]
+        .as_str()
+        .or_else(|| body["error"].as_str())
+        .or_else(|| body["code"].as_str());
+    if status == 401
+        || (status == 400
+            && matches!(
+                code,
+                Some(
+                    "invalid_grant"
+                        | "refresh_token_expired"
+                        | "refresh_token_revoked"
+                        | "refresh_token_reused"
+                )
+            ))
+    {
+        session::REJECTED
+    } else {
+        session::RETRY
+    }
+}
+
+fn refresh_owned_by_codex(active: bool, running: bool, auth: &Value) -> R<bool> {
+    if !active || !running {
+        return Ok(false);
+    }
+    let (access, _) = codex_pair(auth)?;
+    if accounts::jwt_exp_secs(&access).is_some_and(|exp| exp <= unix_secs()) {
+        return Err(session::MANAGED.into());
+    }
+    Ok(true)
+}
+
+// Once an exchange starts, a cancelled quota view or disconnected router client
+// must not drop its result. Keep both the app and vault locks until DPAPI commit.
 pub async fn ensure_fresh_codex_token(
     client: &reqwest::Client,
     dir: &Path,
     account_id: &str,
     current_auth: &Value,
 ) -> R<(String, String)> {
-    let pool_id = format!("oauth:codex:{account_id}");
-    let lock = account_refresh_lock(&pool_id);
-    let _guard = lock.lock().await;
+    if !session::expires_soon(current_auth) {
+        return codex_pair(current_auth);
+    }
+    let home = folder("USERPROFILE").map_err(|_| session::RETRY)?;
+    refresh_codex_at(
+        client,
+        dir,
+        account_id,
+        current_auth,
+        home,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
 
-    let mut auth = current_auth.clone();
-    if let Ok(book) = accounts::read_book(dir) {
-        if let Some(raw) = book
-            .apps
-            .get("codex")
-            .and_then(|items| items.iter().find(|a| a.id == account_id))
-            .and_then(|a| a.files.get("auth.json"))
-            .and_then(Option::as_deref)
+async fn refresh_codex_at(
+    client: &reqwest::Client,
+    dir: &Path,
+    account_id: &str,
+    current_auth: &Value,
+    home: PathBuf,
+    #[cfg(test)] local_test: Option<(u16, bool)>,
+) -> R<(String, String)> {
+    let dir = dir.to_owned();
+    let id = account_id.to_owned();
+    let original = current_auth.clone();
+    let client = client.clone();
+    tokio::spawn(async move {
+        let lock = account_refresh_lock(&format!("oauth:codex:{id}"));
+        let _single = lock.lock().await;
+        let _change = tokio::time::timeout(Duration::from_secs(4), updates::APP_CHANGE.lock())
+            .await
+            .map_err(|_| session::RETRY)?;
+        let _guard = accounts::session_guard(&dir).map_err(|_| session::RETRY)?;
+        let (mut auth, active) = latest_codex_auth(&home, &dir, &id, &original)?;
+        let pair = codex_pair(&auth)?;
+        if !session::expires_soon(&auth) {
+            return Ok(pair);
+        }
+        #[cfg(not(test))]
+        let (endpoint, running) = (
+            CODEX_TOKEN_URL,
+            active && desktop::check("codex").await.is_err(),
+        );
+        #[cfg(test)]
+        let (endpoint, running) = match local_test {
+            Some((port, running)) => (format!("http://127.0.0.1:{port}/token"), running),
+            None => return Err(session::RETRY.into()),
+        };
+        if refresh_owned_by_codex(active, running, &auth)? {
+            return Ok(pair);
+        }
+        let Some(refresh) = auth["tokens"]["refresh_token"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return if accounts::jwt_exp_secs(&pair.0).is_some_and(|exp| exp <= unix_secs()) {
+                Err(session::INCOMPLETE.into())
+            } else {
+                Ok(pair)
+            };
+        };
+        let resp = client
+            .post(endpoint)
+            .timeout(Duration::from_secs(20))
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh),
+                ("client_id", CODEX_CLIENT_ID),
+            ])
+            .send()
+            .await
+            .map_err(|_| session::RETRY)?;
+        let status = resp.status();
+        let body = resp.json::<Value>().await;
+        if !status.is_success() {
+            // A client may have renewed the same account independently while
+            // this request was in flight. Re-read it before prompting for login.
+            let (latest, _) = latest_codex_auth(&home, &dir, &id, &original)?;
+            if accounts::codex_auth_is_newer(&latest, &auth) && !session::expires_soon(&latest) {
+                return codex_pair(&latest);
+            }
+            return Err(refresh_failure(status.as_u16(), &body.unwrap_or(Value::Null)).into());
+        }
+        let body = body.map_err(|_| session::RETRY)?;
+        let old = auth.clone();
+        let tokens = auth["tokens"].as_object_mut().ok_or(session::INCOMPLETE)?;
+        if !body["access_token"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
         {
-            if let Ok(disk) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-                if disk != auth && !accounts::codex_same_identity(&disk, &auth) {
-                    return Err("Danh tính phiên Codex thay đổi trong khi làm mới token.".into());
-                }
-                if accounts::codex_auth_valid(&disk) && accounts::codex_auth_is_newer(&disk, &auth)
-                {
-                    auth = disk;
-                }
+            return Err(session::RETRY.into());
+        }
+        for key in ["access_token", "refresh_token", "id_token"] {
+            if let Some(value) = body[key].as_str().filter(|s| !s.trim().is_empty()) {
+                tokens.insert(key.into(), json!(value));
             }
         }
-    }
-
-    let access = auth["tokens"]["access_token"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or("Phiên Codex thiếu access_token.")?
-        .to_owned();
-    let acct = auth["tokens"]["account_id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or("Phiên Codex thiếu account_id.")?
-        .to_owned();
-
-    let needs_refresh =
-        accounts::jwt_exp_secs(&access).is_some_and(|exp| exp <= unix_secs().saturating_add(120));
-    let Some(refresh) = auth["tokens"]["refresh_token"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok((access, acct));
-    };
-    if !needs_refresh {
-        return Ok((access, acct));
-    }
-
-    let resp = client
-        .post(CODEX_TOKEN_URL)
-        .timeout(Duration::from_secs(20))
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh),
-            ("client_id", CODEX_CLIENT_ID),
-        ])
-        .send()
-        .await
-        .map_err(|_| "Không làm mới được token Codex.")?;
-    if !resp.status().is_success() {
-        return Err("Phiên Codex hết hạn và không làm mới được token.".into());
-    }
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|_| "Phản hồi làm mới token Codex không hợp lệ.")?;
-    let new_access = body["access_token"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or("Phản hồi làm mới token Codex thiếu access_token.")?
-        .to_owned();
-    if let Some(tokens) = auth.get_mut("tokens").and_then(Value::as_object_mut) {
-        tokens.insert("access_token".into(), json!(new_access));
-        if let Some(rt) = body["refresh_token"].as_str().filter(|s| !s.is_empty()) {
-            tokens.insert("refresh_token".into(), json!(rt));
+        auth["last_refresh"] = json!(format_rfc3339_utc(unix_secs()));
+        if !accounts::codex_same_identity(&old, &auth) {
+            return Err(session::CHANGED.into());
         }
-        if let Some(it) = body["id_token"].as_str().filter(|s| !s.is_empty()) {
-            tokens.insert("id_token".into(), json!(it));
-        }
-    }
-    if let Some(obj) = auth.as_object_mut() {
-        obj.insert(
-            "last_refresh".into(),
-            json!(format_rfc3339_utc(unix_secs())),
-        );
-    }
-    let persist_dir = dir.to_owned();
-    let persist_home = folder("USERPROFILE").ok();
-    let persist_id = account_id.to_owned();
-    let persist_val = auth.clone();
-    tokio::task::spawn_blocking(move || {
-        persist_refreshed_auth(
-            &persist_dir,
-            persist_home.as_deref(),
-            "codex",
-            &persist_id,
-            "auth.json",
-            &persist_val,
-        )
+        let fresh = codex_pair(&auth)?;
+        // Never copy a backup into a different session or update a Desktop file
+        // that changed since the exchange started.
+        let sync_home = if active
+            && accounts::read_opt(&home.join(".codex/auth.json"))
+                .ok()
+                .flatten()
+                .as_deref()
+                .and_then(|v| session::parse(v).ok())
+                .as_ref()
+                == Some(&old)
+        {
+            Some(home.as_path())
+        } else {
+            None
+        };
+        persist_locked(&dir, sync_home, "codex", &id, "auth.json", &auth)
+            .map_err(|_| session::NOT_SAVED)?;
+        Ok(fresh)
     })
     .await
-    .map_err(|_| "Không thể hoàn tất lưu token Codex mới.".to_owned())??;
-    Ok((new_access, acct))
+    .map_err(|_| session::RETRY.to_owned())?
 }
 
 fn gemini_expired(auth: &Value) -> bool {
@@ -2212,5 +2353,131 @@ mod tests {
 
         let (sub_ping, err_ping) = inspect_sse_buffer(b"data: {\"type\":\"ping\"}\n\n");
         assert!(!sub_ping && err_ping.is_none());
+    }
+}
+
+#[cfg(test)]
+mod codex_renewal_tests {
+    use super::*;
+    use crate::accounts::session_continuity::{check_vault, sample, setup};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn running_codex_owns_the_live_session_even_at_expiry() {
+        let expired = sample(unix_secs() - 1, "2026-01-01T00:00:00Z", "last");
+        let (_tmp, home, dir, id) = setup(&expired, &expired);
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let reason = refresh_codex_at(
+            &client(),
+            &dir,
+            &id,
+            &expired,
+            home.clone(),
+            Some((port, true)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(reason, session::MANAGED);
+        let fresh = sample(unix_secs() + 7200, "2026-01-02T00:00:00Z", "new");
+        fs::write(home.join(".codex/auth.json"), fresh.to_string()).unwrap();
+        let got = refresh_codex_at(&client(), &dir, &id, &expired, home, Some((port, true)))
+            .await
+            .unwrap();
+        assert!(got == codex_pair(&fresh).unwrap());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), server.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_reader_and_parallel_check_commit_one_renewal() {
+        let expired = sample(unix_secs() - 3600, "2026-01-01T00:00:00Z", "before");
+        let (_tmp, home, dir, id) = setup(&expired, &expired);
+        let path = home.join(".codex/auth.json");
+        fs::remove_file(&path).unwrap();
+        let fresh = sample(unix_secs() + 7200, "2026-01-02T00:00:00Z", "after");
+        let payload = fresh["tokens"].to_string();
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let refresh = || {
+            let (d, h, i, copy) = (dir.clone(), home.clone(), id.clone(), expired.clone());
+            tokio::spawn(async move {
+                refresh_codex_at(&client(), &d, &i, &copy, h, Some((port, false))).await
+            })
+        };
+        let reader = refresh();
+        let (mut conn, _) = tokio::time::timeout(Duration::from_secs(8), server.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0; 4096];
+        assert!(conn.read(&mut buf).await.unwrap() > 0);
+        assert!(accounts::session_guard(&dir).is_err());
+        let second = refresh();
+        reader.abort();
+        conn.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",payload.len(),payload).as_bytes()).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(got == codex_pair(&fresh).unwrap());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), server.accept())
+                .await
+                .is_err()
+        );
+        let b = accounts::read_book(&dir).unwrap();
+        assert!(session::snapshot(&b.apps["codex"][0]).unwrap()["tokens"] == fresh["tokens"]);
+        assert!(
+            !path.exists(),
+            "Refreshing a saved card re-created a signed-out desktop"
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_store_never_consumes_refresh_token() {
+        let expired = sample(unix_secs() - 1, "2026-01-01T00:00:00Z", "saved");
+        let (_tmp, home, dir, id) = setup(&expired, &expired);
+        let lock = accounts::session_guard(&dir).unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let res = tokio::time::timeout(
+            Duration::from_secs(6),
+            refresh_codex_at(&client(), &dir, &id, &expired, home, Some((port, false))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.unwrap_err(), session::RETRY);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), server.accept())
+                .await
+                .is_err()
+        );
+        drop(lock);
+        check_vault(&dir, &expired);
+    }
+
+    #[test]
+    fn transient_provider_errors_are_not_revocations() {
+        for code in [400, 403, 408, 429, 500, 502, 503, 504] {
+            assert_eq!(refresh_failure(code, &Value::Null), session::RETRY);
+        }
+        assert_eq!(
+            refresh_failure(400, &json!({"error":"invalid_grant"})),
+            session::REJECTED
+        );
+        assert_eq!(refresh_failure(401, &Value::Null), session::REJECTED);
     }
 }

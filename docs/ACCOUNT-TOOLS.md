@@ -1,10 +1,22 @@
-# Orbit Switch 0.6.11
+# Orbit Switch 0.6.12
 
 ## Dashboard
 
 Open **Dashboard** to review all six platforms. The refresh runs up to three checks concurrently. Codex and compatible API providers can report limits for saved sessions. Claude Desktop reports local organization data separately. Antigravity checks its active CLI account and labels the last measurement for each saved account with its original timestamp. An expired window does not imply a full quota.
 
 Use **Web sign-in only** to open the provider's site in the selected Chrome profile without installing a CLI or replacing a local session. Use **Sign in now** for a CLI session. When Codex is missing, its separate preparation button can download and verify the CLI before you begin signing in.
+
+## Codex sessions
+
+Save the account in Orbit once and leave Orbit running. Every 15 seconds, Orbit checks for changes to `%USERPROFILE%\.codex\auth.json`. When Codex writes a newer session that can be renewed, Orbit updates the encrypted copy for the same account and workspace. The Accounts panel can stay closed. The background check skips custom `CODEX_HOME` directories and never adds a new account.
+
+If you sign out in Codex, Orbit keeps the saved card and leaves Codex signed out. To use a saved session again, select **Switch** on its card. A saved copy cannot restore access that OpenAI has revoked.
+
+If a refresh fails, follow the message on the card.
+
+- **Codex is managing the session.** Let the running client finish its renewal, then refresh the account in Orbit.
+- **Temporary failure.** Check your connection and retry. If Orbit reports a storage error, check free space and write permissions for `%LOCALAPPDATA%\OrbitDirect`.
+- **Renewal rejected.** Sign in again for the affected account. Keep the other saved accounts in place.
 
 ## Account tools
 
