@@ -1,4 +1,4 @@
-# Orbit Switch 0.6.16
+# Orbit Switch 0.6.17
 
 ## Dashboard
 
@@ -60,7 +60,9 @@ In Orbit, press **Ctrl + Shift + K** to open Google account tools. **Ctrl + Shif
 
 When Desktop reports a quota error, Orbit verifies the local Desktop process, original conversation and user turn, then checks the failing model family's quota. The current quota must be exhausted. Orbit chooses the saved backup in the same group with the highest remaining minimum across matching windows. If every backup is at or below the background switch threshold, recovery can still use one with a fresh positive balance in every matching window. Orbit checks the new CLI identity and quota before returning a single continuation request through that same hook. It never closes Desktop, types into the editor or opens a second conversation.
 
-**Select Continue on the welcome screen after automatic switching** is a separate opt-in for accounts saved when you enable it. It accepts the English **Before you get started** form only when both options are already checked. This allows Google to use your interaction data and send email updates under the [Antigravity terms](https://antigravity.google/terms) and [Google Privacy Policy](https://policies.google.com/privacy). Orbit checks the form, both links and the local Antigravity window, invokes Continue once and waits for the form to close. Review any changed form yourself. Turn this setting off and back on to include newly saved accounts.
+**Select Continue on the welcome screen after automatic switching** is a separate opt-in for accounts saved when you enable it. Orbit restores Antigravity Desktop if minimized and asks Windows to bring it to the front. It accepts the English **Before you get started** form only when both options are already checked. This allows Google to use your interaction data and send email updates under the [Antigravity terms](https://antigravity.google/terms) and [Google Privacy Policy](https://policies.google.com/privacy). Orbit checks the window, form and links before selecting Continue once per distinct form. Review any changed form yourself. Turn this setting off and back on to include newly saved accounts.
+
+During a quota stop, leave the original conversation open. Orbit waits for the welcome screen to close and the original conversation and its message box to become visible. Only the original Stop hook can request continuation. If Windows denies focus or the task changes, Orbit will not type or send a follow-up message.
 
 Cancellation, other active tasks, missing status, a separate CLI or an already continued turn prevent recovery. An encrypted local record of recent turn identifiers prevents repeat attempts. Orbit does not read the transcript for this check. The hook cannot recover a turn that already stopped before it was enabled. If Desktop does not deliver a qualifying event or keeps its previous sign-in, check the account and task manually. A continuation request does not confirm that the task finished.
 

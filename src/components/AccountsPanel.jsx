@@ -171,7 +171,9 @@ export default function AccountsPanel({
   const lastAttempt = useRef(0);
   const running = useRef(false);
   const [resumeInstalled, setResumeInstalled] = useState(false);
+  const [resumeHookMismatch, setResumeHookMismatch] = useState(false);
   const [welcomeEnabled, setWelcomeEnabled] = useState(false);
+  const [welcomeUncovered, setWelcomeUncovered] = useState(0);
   const [resumeListening, setResumeListening] = useState(false);
   const [resumePending, setResumePending] = useState(false);
   const [resumeStatus, setResumeStatus] = useState("");
@@ -192,10 +194,12 @@ export default function AccountsPanel({
     options.background && !agyExternalGateway && !missing && data.active &&
     savedSnapCount >= 2 && !login && !edit && !confirm && !watchDesktop);
 
-  function syncResume(change = null, welcome = null) {
-    const saving = change !== null || welcome !== null;
+  function syncResume(change = null, welcome = null, relink = false) {
+    const saving = change !== null || welcome !== null || relink;
     const settings = {
-      change, welcome,
+      change,
+      welcome,
+      relink: relink ? true : null,
       account: resumeReady ? data.active : "",
       threshold: resumeReady ? threshold : 0,
       model: options.model,
@@ -204,9 +208,11 @@ export default function AccountsPanel({
     configQueue.current = configQueue.current.then(async () => {
       try {
         const state = await invoke("agy_resume_config", settings);
-        setResumeInstalled(state.installed);
-        setWelcomeEnabled(state.welcome);
-        setResumeListening(state.ready);
+        setResumeInstalled(!!state.installed);
+        setResumeHookMismatch(!!state.hook_mismatch);
+        setWelcomeEnabled(!!state.welcome);
+        setWelcomeUncovered(Number(state.welcome_uncovered) || 0);
+        setResumeListening(!!state.ready);
         if (saving) setResumeStatus("");
       } catch (e) {
         setResumeListening(false);
@@ -219,7 +225,7 @@ export default function AccountsPanel({
 
   useEffect(() => {
     syncResume();
-  }, [resumeReady, threshold, data.active, options.model]);
+  }, [resumeReady, threshold, data.active, options.model, savedSnapCount]);
 
   useEffect(() => {
     const subscription = listen("agy-stop-result", ({ payload }) => {
@@ -682,12 +688,71 @@ export default function AccountsPanel({
               </select>
             </label>
           )}
+          {threshold > 0 && savedSnapCount >= 2 && (
+            <div className="agyRecoveryBar">
+              {resumeHookMismatch ? (
+                <>
+                  <small className="warnText">
+                    {tr("Hook đang trỏ bản Orbit.exe khác.")}
+                  </small>
+                  <button
+                    type="button"
+                    disabled={!!busy || resumePending}
+                    onClick={() => syncResume(true, null, true)}
+                  >
+                    {tr("Cập nhật hook")}
+                  </button>
+                </>
+              ) : resumeReady && resumeListening && welcomeEnabled && welcomeUncovered === 0 ? (
+                <small className="okText">
+                  {tr("Tự tiếp tục tác vụ & bỏ qua màn hình chào: Sẵn sàng")}
+                </small>
+              ) : resumeReady && resumeListening && welcomeEnabled && welcomeUncovered > 0 ? (
+                <>
+                  <small className="warnText">
+                    {tr("Có tài khoản mới chưa xác nhận màn hình chào.")}
+                  </small>
+                  <button
+                    type="button"
+                    disabled={!!busy || resumePending}
+                    onClick={() => syncResume(null, true)}
+                  >
+                    {tr("Cập nhật đồng ý")}
+                  </button>
+                </>
+              ) : resumeReady && resumeListening && !welcomeEnabled ? (
+                <>
+                  <small>
+                    {tr("Tự tiếp tục tác vụ đang bật · chưa tự bấm Continue màn hình chào")}
+                  </small>
+                  <button
+                    type="button"
+                    disabled={!!busy || resumePending}
+                    onClick={() => syncResume(null, true)}
+                  >
+                    {tr("Bật tự bấm Continue")}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!!busy || resumePending}
+                  onClick={() => {
+                    if (!options.hotSwitch) change("hotSwitch", true);
+                    syncResume(true, null);
+                  }}
+                >
+                  {tr("Bật tự tiếp tục tác vụ Desktop")}
+                </button>
+              )}
+            </div>
+          )}
         </AutoSwitchToggle>
       )}
       <SafeSwitch app="agy" busy={busy} />
       {!edit && !confirm && <AccountTools toolsRef={tools} data={data} busy={busy}
-        resume={{ installed: resumeInstalled, pending: resumePending, ready: resumeReady && resumeListening,
-          welcome: welcomeEnabled, canEnableWelcome: savedSnapCount >= 2, toggle: syncResume }}
+        resume={{ installed: resumeInstalled, hookMismatch: resumeHookMismatch, pending: resumePending, ready: resumeReady && resumeListening,
+          welcome: welcomeEnabled, uncovered: welcomeUncovered, canEnableWelcome: savedSnapCount >= 2, toggle: syncResume }}
         privacy={privacy} togglePrivacy={togglePrivacy} options={options} change={change}
         switchTo={quickSwitch} action={(op,email,profile)=>run(tr("Đang cập nhật…"),()=>call(op,email,profile))}/>}
       {resumeStatus && <p role="status" className="googleStatus">{tr(resumeStatus)}

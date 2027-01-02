@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(test)]
 use std::time::Duration;
 use std::{
     collections::HashSet,
@@ -409,6 +408,52 @@ fn is_agy_service_name(name: &str) -> bool {
     lower == "agy.exe" || lower.starts_with("language_server")
 }
 
+// Desktop also runs its own executable as a Node sidecar. An Electron
+// --type flag is absent in this mode, so verify the loader and ancestry.
+fn is_agy_sidecar(cmd: &str, home: &Path) -> bool {
+    let Some(args) = windows_arguments(cmd) else {
+        return false;
+    };
+    let [_, import, main] = args.as_slice() else {
+        return false;
+    };
+    let loader = home.join(".gemini/antigravity/lib/node_modules/sidecar_sdk/register_loader.js");
+    main == "main.mjs"
+        && reqwest::Url::from_file_path(loader)
+            .is_ok_and(|url| import == &format!("--import={url}"))
+}
+
+fn is_agy_daemon(cmd: &str, home: &Path) -> bool {
+    let Some(args) = windows_arguments(cmd) else {
+        return false;
+    };
+    let [_, log, server, run] = args.as_slice() else {
+        return false;
+    };
+    server == "server"
+        && run == "run"
+        && log.strip_prefix("--log-file=").is_some_and(|path| {
+            same_windows_file(
+                Path::new(path),
+                &home.join(".gemini/antigravity-cli/daemon/cli-server.log"),
+            )
+        })
+}
+
+fn daemon_is_idle(output: &str, pid: u32) -> bool {
+    let unique = |key: &str| {
+        let mut fields = output
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix(key).map(str::trim));
+        let first = fields.next()?;
+        fields.next().is_none().then_some(first)
+    };
+    pid != 0
+        && unique("Status:") == Some("running")
+        && unique("PID:").and_then(|v| v.parse::<u32>().ok()) == Some(pid)
+        && unique("Active turns:") == Some("0")
+}
+
 fn is_supervised_agy_service(name: &str, cmd: &str) -> bool {
     if !cmd_option(cmd, "--app_data_dir").is_some_and(|v| v.eq_ignore_ascii_case("antigravity")) {
         return false;
@@ -447,6 +492,7 @@ fn is_shell_or_terminal(name: &str) -> bool {
 pub struct AgyHotReload {
     roots: Vec<ProcId>,
     services: Vec<ProcId>,
+    daemon: Option<ProcId>,
 }
 impl AgyHotReload {
     pub(crate) fn trusted_hub(&self) -> Option<(u32, u32)> {
@@ -460,7 +506,7 @@ impl AgyHotReload {
         if !same_windows_file(&app.exe, &installed) || !same_windows_file(&server.exe, &service) {
             return None;
         }
-        for p in [app, server] {
+        for p in [app, server].into_iter().chain(&self.daemon) {
             use windows_sys::Win32::System::Threading::{
                 OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             };
@@ -490,11 +536,36 @@ impl AgyHotReload {
     }
 }
 
-fn snapshot_agy_processes() -> R<Option<(Vec<ProcId>, Vec<ProcId>)>> {
-    agy_processes(None)
+async fn snapshot_agy_processes(hook_pid: Option<u32>) -> R<Option<AgyHotReload>> {
+    let state = tokio::task::spawn_blocking(move || agy_processes(hook_pid))
+        .await
+        .map_err(|_| UNKNOWN)??;
+    if let Some(desktop) = &state {
+        if let Some(daemon) = &desktop.daemon {
+            // The CLI daemon survives its terminals. Its presence alone cannot
+            // prove idleness. Require a fresh report from this exact process.
+            let report = tokio::time::timeout(
+                Duration::from_secs(3),
+                google::command(&daemon.exe, &["server", "status"]),
+            )
+            .await
+            .map_err(|_| DEFERRED)?
+            .map_err(|_| DEFERRED)?;
+            if !report.status.success()
+                || desktop.trusted_hub().is_none()
+                || !daemon_is_idle(
+                    std::str::from_utf8(&report.stdout).map_err(|_| DEFERRED)?,
+                    daemon.pid,
+                )
+            {
+                return Err(DEFERRED.into());
+            }
+        }
+    }
+    Ok(state)
 }
 
-fn same_windows_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_windows_file(a: &Path, b: &Path) -> bool {
     a.components()
         .map(|c| c.as_os_str().to_ascii_lowercase())
         .eq(b.components().map(|c| c.as_os_str().to_ascii_lowercase()))
@@ -518,15 +589,12 @@ fn desktop_hook_identity_accepts_only_the_expected_installation() {
 }
 
 pub(crate) async fn agy_stop_owner(pid: u32) -> R<AgyHotReload> {
-    tokio::task::spawn_blocking(move || {
-        let (roots, services) = agy_processes(Some(pid))?.ok_or(DEFERRED)?;
-        Ok(AgyHotReload { roots, services })
-    })
-    .await
-    .map_err(|_| UNKNOWN)?
+    snapshot_agy_processes(Some(pid))
+        .await?
+        .ok_or(DEFERRED.into())
 }
 
-fn agy_processes(hook_pid: Option<u32>) -> R<Option<(Vec<ProcId>, Vec<ProcId>)>> {
+fn agy_processes(hook_pid: Option<u32>) -> R<Option<AgyHotReload>> {
     use std::collections::HashMap;
     use windows_sys::Win32::{
         Foundation::{GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
@@ -588,7 +656,9 @@ fn agy_processes(hook_pid: Option<u32>) -> R<Option<(Vec<ProcId>, Vec<ProcId>)>>
         Some((cmd, ProcId { pid, started, exe }))
     };
 
+    let home = folder("USERPROFILE")?;
     let mut roots = Vec::new();
+    let mut sidecars = Vec::new();
     let mut agy_candidates = Vec::new();
     for (&pid, (_, name)) in &tree {
         if is_owned_probe(pid) {
@@ -599,25 +669,37 @@ fn agy_processes(hook_pid: Option<u32>) -> R<Option<(Vec<ProcId>, Vec<ProcId>)>>
         {
             let (cmd, info) = open_info(pid).ok_or(DEFERRED)?;
             if is_antigravity_root(name, &cmd) {
-                roots.push(info);
+                if is_agy_sidecar(&cmd, &home) {
+                    sidecars.push(info);
+                } else {
+                    roots.push(info);
+                }
             }
         } else if is_agy_service_name(name) {
             agy_candidates.push((pid, name.clone()));
         }
     }
 
-    if roots.is_empty() && agy_candidates.is_empty() {
+    if roots.is_empty() && agy_candidates.is_empty() && sidecars.is_empty() {
         return Ok(None);
     }
-    if roots.is_empty() && !agy_candidates.is_empty() {
+    if roots.is_empty() {
         return Err(DEFERRED.into());
     }
 
     let mut services = Vec::new();
+    let mut daemon = None;
     for (pid, name) in agy_candidates {
         let Some((cmd, svc_info)) = open_info(pid) else {
             return Err(DEFERRED.into());
         };
+        if name.eq_ignore_ascii_case("agy.exe") && is_agy_daemon(&cmd, &home) {
+            if daemon.is_some() || !same_windows_file(&svc_info.exe, &google::cli()?) {
+                return Err(DEFERRED.into());
+            }
+            daemon = Some(svc_info);
+            continue;
+        }
         if !is_supervised_agy_service(&name, &cmd) {
             return Err(DEFERRED.into());
         }
@@ -659,6 +741,30 @@ fn agy_processes(hook_pid: Option<u32>) -> R<Option<(Vec<ProcId>, Vec<ProcId>)>>
             return Err(DEFERRED.into());
         }
         services.push(svc_info);
+    }
+
+    for child in sidecars {
+        let shell_pid = tree.get(&child.pid).ok_or(DEFERRED)?.0;
+        let hub_pid = tree.get(&shell_pid).ok_or(DEFERRED)?.0;
+        let (args, shell) = open_info(shell_pid).ok_or(DEFERRED)?;
+        let launcher = folder("APPDATA")?
+            .join("Antigravity")
+            .join("bin")
+            .join("agy-node.cmd");
+        let ([root], [hub]) = (roots.as_slice(), services.as_slice()) else {
+            return Err(DEFERRED.into());
+        };
+        if !same_windows_file(&child.exe, &root.exe)
+            || !same_windows_file(&shell.exe, &folder("SystemRoot")?.join("System32/cmd.exe"))
+            || !args
+                .to_ascii_lowercase()
+                .contains(&format!("\"{}\"", launcher.display()).to_ascii_lowercase())
+            || hub.pid != hub_pid
+            || hub.started > shell.started
+            || shell.started > child.started
+        {
+            return Err(DEFERRED.into());
+        }
     }
 
     if let Some(pid) = hook_pid {
@@ -726,19 +832,29 @@ fn agy_processes(hook_pid: Option<u32>) -> R<Option<(Vec<ProcId>, Vec<ProcId>)>>
     // Process enumeration order is not stable between the two checks.
     roots.sort_unstable_by_key(|p| p.pid);
     services.sort_unstable_by_key(|p| p.pid);
-    Ok(Some((roots, services)))
+    Ok(Some(AgyHotReload {
+        roots,
+        services,
+        daemon,
+    }))
+}
+
+// A delayed onboarding dialog may cover a running conversation. Identifying
+// its window does not grant permission to switch or restart the service.
+pub(crate) fn agy_welcome_owner() -> Option<AgyHotReload> {
+    let owner = agy_processes(None).ok()??;
+    owner.trusted_hub()?;
+    Some(owner)
 }
 
 pub async fn inspect_agy_hot_reload(home: &Path) -> R<Option<AgyHotReload>> {
+    let Some(desktop) = snapshot_agy_processes(None).await.map_err(|_| {
+        "Đã hoãn chuyển nhanh vì có CLI riêng hoặc chưa xác minh được dịch vụ Antigravity. Orbit sẽ tự kiểm tra lại."
+    })? else {
+        return Ok(None);
+    };
     let home = home.to_owned();
     tokio::task::spawn_blocking(move || {
-        let snapshot = snapshot_agy_processes().map_err(|_| {
-            "Đã hoãn chuyển nhanh vì có CLI riêng hoặc chưa xác minh được dịch vụ Antigravity. Orbit sẽ tự kiểm tra lại."
-        })?;
-        let Some((roots, services)) = snapshot else {
-            return Ok(None);
-        };
-        let desktop = AgyHotReload { roots, services };
         desktop.require_idle(&home)?;
         Ok(Some(desktop))
     })
@@ -1238,6 +1354,52 @@ fn kill_job_attaches_and_terminates_child() {
 }
 
 #[test]
+fn agy_sidecar_requires_the_exact_installed_loader_and_entrypoint() {
+    let home = Path::new(r"C:\Users\Local Tester");
+    let cmd = r#""C:\Programs\Antigravity.exe"  --import=file:///C:/Users/Local%20Tester/.gemini/antigravity/lib/node_modules/sidecar_sdk/register_loader.js main.mjs"#;
+    assert!(is_agy_sidecar(cmd, home));
+    for other in [
+        cmd.replace("main.mjs", "project.mjs"),
+        cmd.replace("register_loader.js", "other.js"),
+        cmd.replace("Local%20Tester", "Other"),
+        format!("{cmd} --other"),
+        r"Antigravity.exe".into(),
+    ] {
+        assert!(!is_agy_sidecar(&other, home));
+    }
+}
+
+#[test]
+fn agy_daemon_requires_the_default_server_and_a_unique_matching_idle_report() {
+    let home = Path::new(r"C:\Users\Local Tester");
+    let cmd = r#""C:\Programs\agy.exe" "--log-file=C:\Users\Local Tester\.gemini\antigravity-cli\daemon\cli-server.log" server run"#;
+    assert!(is_agy_daemon(cmd, home));
+    for other in [
+        cmd.replace("server run", "server restart"),
+        cmd.replace("Local Tester", "Other"),
+        format!("{cmd} -p hello"),
+        "agy.exe login".into(),
+        "agy.exe server run".into(),
+    ] {
+        assert!(!is_agy_daemon(&other, home));
+    }
+    let idle = "Status: running\r\nPID: 42\r\nVersion: 1.6.6\r\nActive turns: 0\r\n";
+    assert!(daemon_is_idle(idle, 42));
+    assert!(!daemon_is_idle(idle, 43));
+    for out in [
+        idle.replace("running", "stopped"),
+        idle.replace("turns: 0", "turns: 1"),
+        idle.replace("turns: 0", "turns: unknown"),
+        idle.replace("Active turns: 0", ""),
+        format!("{idle}Active turns: 1"),
+        format!("{idle}PID: 42"),
+        String::new(),
+    ] {
+        assert!(!daemon_is_idle(&out, 42));
+    }
+}
+
+#[test]
 fn agy_switch_recognizes_only_supervised_services() {
     assert!(is_antigravity_root(
         "Antigravity.exe",
@@ -1275,6 +1437,7 @@ fn agy_switch_requires_verified_hub_and_idle_tasks() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let mut app = AgyHotReload {
+        daemon: None,
         roots: vec![ProcId {
             pid: 1,
             started: 1,
@@ -1351,11 +1514,11 @@ fn agy_switch_requires_verified_hub_and_idle_tasks() {
 #[ignore = "Read-only check with Antigravity Desktop and its managed hub running"]
 async fn installed_agy_hub_preflight() {
     let home = folder("USERPROFILE").unwrap();
-    let (roots, services) = snapshot_agy_processes()
+    let state = snapshot_agy_processes(None)
+        .await
         .unwrap()
         .expect("Open Antigravity Desktop");
-    assert!(!roots.is_empty() && !services.is_empty());
-    let state = AgyHotReload { roots, services };
+    assert!(state.trusted_hub().is_some());
     let live = state.require_idle(&home);
     assert_ne!(
         live.as_ref().err().map(String::as_str),

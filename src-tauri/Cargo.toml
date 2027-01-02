@@ -1,6 +1,6 @@
 [package]
 name="orbit"
-version="0.6.16"
+version="0.6.17"
 edition="2021"
 license="GPL-3.0-only"
 
@@ -32,6 +32,9 @@ fs2="0.4"
 rusqlite= {version="0.41",features= ["bundled", "fallible_uint"] }
 prost="0.13"
 tauri-winrt-notification = "0.9"
+
+[dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_StationsAndDesktops", "Win32_Graphics_Gdi"] }
 
 [profile.dev]
 debug=0

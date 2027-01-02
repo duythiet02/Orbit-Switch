@@ -443,7 +443,7 @@ fn signed_email(text: &str) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-async fn command(exe: &Path, args: &[&str]) -> R<std::process::Output> {
+pub(crate) async fn command(exe: &Path, args: &[&str]) -> R<std::process::Output> {
     let mut cmd = tokio::process::Command::new(exe);
     cmd.args(args)
         .current_dir(folder("USERPROFILE")?)
@@ -1260,6 +1260,33 @@ enum SwitchCheck {
     Stop(Box<resume::Attempt>),
 }
 
+fn switch_cooling_down(history: &[Value], now: u64, native_stop: bool) -> bool {
+    history.iter().any(|event| {
+        let age = now.saturating_sub(event["at"].as_u64().unwrap_or_default());
+        match event["event"].as_str() {
+            // A confirmed Stop is also guarded by its turn and execution number.
+            Some("switch") if native_stop => age < 10,
+            Some("switch" | "pending" | "failed" | "expired") => age < 60,
+            Some("unverified" | "login") if native_stop => age < 60,
+            _ => false,
+        }
+    })
+}
+
+#[test]
+fn native_stop_and_idle_poll_use_consistent_cooldowns() {
+    let history = [json!({"event":"switch", "at":100})];
+    assert!(switch_cooling_down(&history, 109, true));
+    assert!(!switch_cooling_down(&history, 110, true));
+    assert!(switch_cooling_down(&history, 110, false));
+    assert!(!switch_cooling_down(&history, 160, false));
+    for event in ["pending", "failed", "expired", "unverified", "login"] {
+        let history = [json!({"event":event, "at":100})];
+        assert!(switch_cooling_down(&history, 159, true));
+        assert!(!switch_cooling_down(&history, 160, true));
+    }
+}
+
 async fn accounts_action(
     op: String,
     email: String,
@@ -1454,12 +1481,11 @@ async fn accounts_action(
                         && now - source.at <= 60
                         && target.at <= now
                         && now - target.at <= 3600)
-                    || book.history.iter().any(|event| {
-                        matches!(
-                            event["event"].as_str(),
-                            Some("switch" | "pending" | "failed" | "expired")
-                        ) && now.saturating_sub(event["at"].as_u64().unwrap_or_default()) < 60
-                    })
+                    || switch_cooling_down(
+                        &book.history,
+                        now,
+                        matches!(check, SwitchCheck::Stop(_)),
+                    )
                 {
                     return Err("Trạng thái đăng nhập đã thay đổi. Hãy tải lại.".into());
                 }
@@ -1473,7 +1499,7 @@ async fn accounts_action(
             // a restarted hub invalidates the earlier decision to switch.
             let cli_only = match &check {
                 SwitchCheck::Stop(attempt) => {
-                    attempt.claim(&home, &dir).await?;
+                    attempt.claim(&home, &dir, &email).await?;
                     true
                 }
                 SwitchCheck::Regular(reloader) if mode == AgySwitch::AutomaticHot => {
@@ -1553,6 +1579,15 @@ async fn accounts_action(
             };
             active = verified.clone();
             book.history[0]["event"] = json!("switch");
+            if mode == AgySwitch::AutomaticHot && cli_only {
+                if let Some(source) = live
+                    .as_deref()
+                    .filter(|s| resume::welcome_active_for(s, &verified))
+                {
+                    book.history[0]["auto_hot"] = json!(true);
+                    book.history[0]["welcome_from"] = json!(source);
+                }
+            }
             activate(&mut book, &verified);
             card(&mut book.list, &verified);
             let quota = refresh_usage(&mut book.list, &exe, &home, &verified).await;
@@ -1570,7 +1605,10 @@ async fn accounts_action(
             if let SwitchCheck::Stop(attempt) = &check {
                 save_book(&dir, &book)?;
                 quota?;
-                attempt.confirm(&home, &dir, &book, &verified).await?;
+                let dismissed = attempt.confirm(&home, &dir, &book, &verified).await?;
+                book.history[0]["welcome_dismissals"] = json!(dismissed);
+                save_book(&dir, &book)?;
+                resume::sync_policy_account(&verified);
                 return Ok(Value::Null);
             }
             if quota.is_err() {
@@ -1581,9 +1619,22 @@ async fn accounts_action(
                 notice = format!(
                     "Đã chuyển phiên CLI sang {verified}. Cửa sổ Antigravity đang mở được giữ nguyên — hãy kiểm tra tài khoản trong ứng dụng trước khi tiếp tục."
                 );
+            }
+            // The welcome screen can block Desktop even when quota refresh
+            // fails. In that case independently recheck the target identity.
+            if mode == AgySwitch::AutomaticHot && cli_only {
+                resume::sync_policy_account(&verified);
                 if let (SwitchCheck::Regular(Some(owner)), Some(source)) = (&check, &live) {
-                    if let Err(e) = welcome::after_switch(&dir, owner, source, &verified).await {
-                        notice = e;
+                    if resume::welcome_active_for(source, &verified)
+                        && quota.is_err()
+                        && !status(&exe).await.is_ok_and(|email| email == verified)
+                    {
+                        notice = welcome::REVIEW.into();
+                    } else {
+                        match welcome::after_switch(&dir, owner, source, &verified, None).await {
+                            Ok(count) => book.history[0]["welcome_dismissals"] = json!(count),
+                            Err(e) => notice = e,
+                        }
                     }
                 }
             }

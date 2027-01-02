@@ -27,6 +27,7 @@ const BLOCKED: &str = "Chưa đủ điều kiện để tiếp tục tác vụ A
 const BACKUP: &str = "Không có phiên dự phòng cùng nhóm đủ hạn mức cho tác vụ này.";
 const STOP_TIMEOUT: u64 = 90;
 const CLAIM_DEADLINE: Duration = Duration::from_secs(36);
+const MAX_CHAIN: u8 = 4;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Policy {
@@ -46,8 +47,25 @@ fn policy() -> R<Policy> {
         .ok_or(BLOCKED.into())
 }
 
+pub(super) fn welcome_active_for(source: &str, target: &str) -> bool {
+    policy().is_ok_and(|p| p.welcome && (p.account == source || p.account == target))
+}
+
+#[allow(dead_code)]
 pub(super) fn welcome_enabled(source: &str) -> bool {
-    policy().is_ok_and(|p| p.welcome && p.account == source)
+    welcome_active_for(source, source)
+}
+
+pub(super) fn sync_policy_account(next_account: &str) {
+    let next = next_account.trim().to_ascii_lowercase();
+    if !email_ok(&next) {
+        return;
+    }
+    if let Ok(mut state) = POLICY.lock() {
+        if let Some(p) = state.as_mut() {
+            p.account = next;
+        }
+    }
 }
 
 fn definition(exe: &Path) -> R<Value> {
@@ -65,7 +83,23 @@ fn definition(exe: &Path) -> R<Value> {
     )
 }
 
-fn configure(home: &Path, exe: &Path, change: Option<bool>) -> R<bool> {
+fn is_orbit_stop_hook_entry(existing: &Value) -> bool {
+    let Some(arr) = existing["Stop"].as_array() else {
+        return false;
+    };
+    arr.len() == 1
+        && arr[0]["type"].as_str() == Some("command")
+        && arr[0]["command"]
+            .as_str()
+            .is_some_and(|cmd| cmd.contains(FLAG) && cmd.to_ascii_lowercase().contains("orbit"))
+}
+
+fn configure_with_relink(
+    home: &Path,
+    exe: &Path,
+    change: Option<bool>,
+    relink: bool,
+) -> R<(bool, bool)> {
     let parent = home.join(".gemini");
     let root = parent.join("config");
     let path = root.join("hooks.json");
@@ -84,6 +118,7 @@ fn configure(home: &Path, exe: &Path, change: Option<bool>) -> R<bool> {
     };
     let hooks = config.as_object_mut().ok_or(CONFIG)?;
     let entry = definition(exe)?;
+    let mut mismatch = false;
     if let Some(existing) = hooks.get(KEY) {
         // Windows keeps the same executable when a shortcut changes path casing.
         let mut canonical = existing.clone();
@@ -98,13 +133,30 @@ fn configure(home: &Path, exe: &Path, change: Option<bool>) -> R<bool> {
             canonical["Stop"][0]["command"] = entry["Stop"][0]["command"].clone();
         }
         if canonical != entry {
-            return Err(CONFIG.into());
+            if is_orbit_stop_hook_entry(existing) {
+                mismatch = true;
+            }
+            if relink && mismatch {
+                // Allowed to update our own entry to the running executable.
+            } else if change.is_none() && mismatch {
+                return Ok((false, true));
+            } else if change == Some(false) && mismatch {
+                // Allow removing a mismatched Orbit hook cleanly.
+            } else {
+                return Err(CONFIG.into());
+            }
         }
     }
     let installed = hooks.contains_key(KEY);
-    let Some(enable) = change.filter(|v| *v != installed) else {
-        return Ok(installed);
+    let needs_write = match change {
+        Some(true) => !installed || (relink && mismatch),
+        Some(false) => installed,
+        None => false,
     };
+    if !needs_write {
+        return Ok((installed && !mismatch, mismatch));
+    }
+    let enable = change.unwrap_or(false);
     if enable {
         hooks.insert(KEY.to_owned(), entry);
     } else {
@@ -119,7 +171,12 @@ fn configure(home: &Path, exe: &Path, change: Option<bool>) -> R<bool> {
         return Err(CONFIG.into());
     }
     write_atomic_bytes(&path, &bytes).map_err(|_| CONFIG)?;
-    Ok(enable)
+    Ok((enable, false))
+}
+
+#[cfg(test)]
+fn configure(home: &Path, exe: &Path, change: Option<bool>) -> R<bool> {
+    configure_with_relink(home, exe, change, false).map(|(enabled, _)| enabled)
 }
 
 #[tauri::command]
@@ -127,27 +184,31 @@ pub async fn agy_resume_config(
     app: tauri::AppHandle,
     change: Option<bool>,
     welcome: Option<bool>,
+    relink: Option<bool>,
     account: String,
     threshold: u8,
     model: String,
 ) -> R<Value> {
-    let mut state = POLICY.lock().map_err(|_| CONFIG)?;
-    *state = None;
-    let enabled = configure(
+    // Perform file I/O BEFORE updating POLICY so passive refreshes never leave a gap.
+    let (enabled, hook_mismatch) = configure_with_relink(
         &folder("USERPROFILE")?,
         &env::current_exe().map_err(|_| CONFIG)?,
         change,
+        relink.unwrap_or(false),
     )?;
     let dir = data_dir()?;
-    let consent = if !enabled && change == Some(false) {
-        welcome::configure(&dir, Some(false))?
+    let (consent, uncovered) = if !enabled && change == Some(false) {
+        welcome::configure(&dir, Some(false))?;
+        (false, 0)
     } else if enabled {
         let _lock = welcome.map(|_| guard()).transpose()?;
-        welcome::configure(&dir, welcome)?
+        let _ = welcome::configure(&dir, welcome)?;
+        welcome::consent_status(&dir)?
     } else {
-        false
+        welcome::consent_status(&dir)?
     };
-    if enabled
+    let next_policy = if enabled
+        && !hook_mismatch
         && matches!(threshold, 5 | 10 | 15 | 20 | 25)
         && email_ok(&account)
         && model.len() <= 128
@@ -161,16 +222,35 @@ pub async fn agy_resume_config(
                 .create(pipe_name()?)
                 .map_err(|_| CONFIG)?;
             LISTENING.store(true, Ordering::Release);
-            tokio::spawn(serve(server, app));
+            tokio::spawn(serve(server, app.clone()));
         }
-        *state = Some(Policy {
+        Some(Policy {
             account,
             threshold,
             model,
             welcome: consent,
-        });
-    }
-    Ok(json!({"installed":enabled,"welcome":consent,"ready":state.is_some()}))
+        })
+    } else {
+        None
+    };
+    let ready = next_policy.is_some();
+    let mut state = POLICY.lock().map_err(|_| CONFIG)?;
+    *state = next_policy;
+    welcome::follow_switch(
+        app,
+        dir,
+        state
+            .as_ref()
+            .filter(|p| p.welcome)
+            .map(|p| p.account.clone()),
+    );
+    Ok(json!({
+        "installed": enabled,
+        "hook_mismatch": hook_mismatch,
+        "welcome": consent,
+        "welcome_uncovered": uncovered,
+        "ready": ready
+    }))
 }
 
 #[derive(Deserialize)]
@@ -195,10 +275,14 @@ enum Family {
 
 fn family(text: &str) -> Option<Family> {
     let t = text.to_ascii_lowercase();
-    match (
-        t.contains("gemini"),
-        t.contains("claude") || t.contains("gpt") || t.starts_with("3p-"),
-    ) {
+    let is_gemini = ["gemini", "neon", "carbon", "helium", "hydrogen", "gemma"]
+        .iter()
+        .any(|k| t.contains(k));
+    let is_third = t.starts_with("3p-")
+        || ["claude", "gpt", "sonnet", "opus", "haiku"]
+            .iter()
+            .any(|k| t.contains(k));
+    match (is_gemini, is_third) {
         (true, false) => Some(Family::Gemini),
         (false, true) => Some(Family::ThirdParty),
         _ => None,
@@ -206,13 +290,14 @@ fn family(text: &str) -> Option<Family> {
 }
 
 impl Stop {
-    fn message(self, home: &Path) -> Option<[u8; 37]> {
+    fn message(self, home: &Path) -> Option<[u8; 38]> {
         let id = self.conversation_id;
         let err = self.error.to_ascii_lowercase();
+        let chain_ok = self.execution_num < u64::from(MAX_CHAIN)
+            && self.continuation_active == (self.execution_num > 0);
         if self.hook_event_name != "Stop"
             || self.termination_reason != "ERROR"
-            || self.execution_num != 0
-            || self.continuation_active
+            || !chain_ok
             || !self.fully_idle
             || ![
                 "individual quota reached",
@@ -225,6 +310,12 @@ impl Stop {
                 "exhausted your quota",
                 "model quota limit exceeded",
                 "exhausted the quota for this model",
+                "you have reached your quota",
+                "quota has been reached",
+                "out of quota",
+                "usage limit reached",
+                "usage limit exceeded",
+                "resource_exhausted",
             ]
             .iter()
             .any(|pattern| err.contains(pattern))
@@ -232,9 +323,12 @@ impl Stop {
                 "rate limit",
                 "per minute",
                 "per second",
+                "rpm",
+                "tpm",
                 "user canceled",
                 "user cancelled",
                 "capacity",
+                "overloaded",
             ]
             .iter()
             .any(|pattern| err.contains(pattern))
@@ -246,17 +340,19 @@ impl Stop {
             .join("antigravity")
             .join("brain")
             .join(&id);
-        if self.artifact_directory_path != home.join(&expected)
-            && self.artifact_directory_path != Path::new("~").join(expected)
+        let rel_expected = Path::new("~").join(&expected);
+        if !desktop::same_windows_file(&self.artifact_directory_path, &home.join(&expected))
+            && self.artifact_directory_path != rel_expected
         {
             return None;
         }
-        let mut msg = [0; 37];
+        let mut msg = [0; 38];
         msg[..36].copy_from_slice(id.as_bytes());
         msg[36] = match family(&self.model_name)? {
             Family::Gemini => 1,
             Family::ThirdParty => 2,
         };
+        msg[37] = self.execution_num as u8;
         Some(msg)
     }
 }
@@ -302,7 +398,7 @@ fn peer(handle: std::os::windows::io::RawHandle, server: bool) -> Option<u32> {
     }
 }
 
-async fn request(msg: [u8; 37]) -> Option<()> {
+async fn request(msg: [u8; 38]) -> Option<()> {
     let mut client = ClientOptions::new().open(pipe_name().ok()?).ok()?;
     peer(client.as_raw_handle(), false)?;
     client.write_all(&msg).await.ok()?;
@@ -349,7 +445,7 @@ pub fn report() {
 
 async fn serve(mut server: NamedPipeServer, app: tauri::AppHandle) {
     while server.connect().await.is_ok() {
-        let mut msg = [0u8; 37];
+        let mut msg = [0u8; 38];
         let pid = peer(server.as_raw_handle(), true);
         if let Some(pid) = pid {
             if matches!(
@@ -381,7 +477,7 @@ async fn serve(mut server: NamedPipeServer, app: tauri::AppHandle) {
     let _ = app.emit("agy-stop-result", "offline");
 }
 
-async fn handle(pid: u32, msg: [u8; 37]) -> R<()> {
+async fn handle(pid: u32, msg: [u8; 38]) -> R<()> {
     let id = std::str::from_utf8(&msg[..36])
         .map_err(|_| BLOCKED)?
         .to_owned();
@@ -393,6 +489,10 @@ async fn handle(pid: u32, msg: [u8; 37]) -> R<()> {
         2 => Family::ThirdParty,
         _ => return Err(BLOCKED.into()),
     };
+    let execution_num = msg[37];
+    if execution_num >= MAX_CHAIN {
+        return Err(BLOCKED.into());
+    }
     let policy = policy()?;
     if !policy.model.is_empty() && family(&policy.model) != Some(kind) {
         return Err(BLOCKED.into());
@@ -410,6 +510,7 @@ async fn handle(pid: u32, msg: [u8; 37]) -> R<()> {
     let attempt = Attempt {
         policy,
         kind,
+        execution_num,
         pid,
         id,
         owner,
@@ -432,6 +533,7 @@ async fn handle(pid: u32, msg: [u8; 37]) -> R<()> {
 pub(super) struct Attempt {
     policy: Policy,
     kind: Family,
+    execution_num: u8,
     pid: u32,
     id: String,
     owner: desktop::AgyHotReload,
@@ -483,9 +585,12 @@ fn quota(rows: &[Value], kind: Family, model: &str, now: u64) -> Option<Quota> {
 }
 
 fn can_resume(source: &Quota, candidate: &Quota) -> bool {
-    // The threshold triggers proactive rotation. A confirmed stop at zero
-    // can still be recovered using the last positive balance in the group.
-    source.remaining == 0.0 && candidate.remaining > 0.0 && source.keys.is_subset(&candidate.keys)
+    // Allow up to 5% quota cache lag when Desktop already confirmed a hard quota Stop error.
+    // Never pick an account that has less/equal remaining quota or < 1% left.
+    source.remaining <= 0.05
+        && candidate.remaining > source.remaining
+        && candidate.remaining >= 0.01
+        && source.keys.is_subset(&candidate.keys)
 }
 
 fn pick<'a>(source: &Quota, choices: impl Iterator<Item = (&'a Card, Quota)>) -> Option<&'a Card> {
@@ -508,23 +613,78 @@ fn pick<'a>(source: &Quota, choices: impl Iterator<Item = (&'a Card, Quota)>) ->
         .map(|(c, _)| c)
 }
 
-fn record_once(dir: &Path, turn: &str) -> R<()> {
-    // Called only under google.lock. Keep a bounded, encrypted list of hashes.
+#[derive(Serialize, Deserialize, Default)]
+struct StopReceipts {
+    #[serde(default)]
+    attempts: Vec<String>,
+    #[serde(default)]
+    chains: BTreeMap<String, Vec<String>>,
+}
+
+fn load_receipts(dir: &Path) -> R<StopReceipts> {
     let file = dir.join("agy-stop-receipts.dat");
-    let mut turns = load::<Vec<String>>(&file)?.unwrap_or_default();
-    if turns.iter().any(|t| t == turn) {
+    if let Ok(Some(receipts)) = load::<StopReceipts>(&file) {
+        return Ok(receipts);
+    }
+    if let Some(legacy) = load::<Vec<String>>(&file)? {
+        return Ok(StopReceipts {
+            attempts: legacy,
+            chains: BTreeMap::new(),
+        });
+    }
+    Ok(StopReceipts::default())
+}
+
+fn tried_accounts(dir: &Path, turn: &str) -> HashSet<String> {
+    load_receipts(dir)
+        .ok()
+        .and_then(|r| r.chains.get(turn).cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.to_ascii_lowercase())
+        .collect()
+}
+
+fn record_attempt(dir: &Path, turn: &str, execution_num: u8, source: &str, target: &str) -> R<()> {
+    // Called only under google.lock. Keep bounded, encrypted attempt hashes and per-turn chains.
+    let file = dir.join("agy-stop-receipts.dat");
+    let mut receipts = load_receipts(dir)?;
+    let key = store::hash(&(turn, execution_num));
+    if receipts
+        .attempts
+        .iter()
+        .any(|t| t == &key || t == turn && execution_num == 0)
+    {
         return Err(BLOCKED.into());
     }
-    turns.insert(0, turn.to_owned());
-    turns.truncate(256);
-    save(&file, &turns)
+    receipts.attempts.insert(0, key);
+    receipts.attempts.truncate(256);
+    let chain = receipts.chains.entry(turn.to_owned()).or_default();
+    for acct in [source, target] {
+        let lower = acct.trim().to_ascii_lowercase();
+        if !lower.is_empty() && !chain.iter().any(|e| e == &lower) {
+            chain.push(lower);
+        }
+    }
+    while receipts.chains.len() > 64 {
+        if let Some(first) = receipts.chains.keys().next().cloned() {
+            receipts.chains.remove(&first);
+        }
+    }
+    save(&file, &receipts)
+}
+
+#[cfg(test)]
+fn record_once(dir: &Path, turn: &str) -> R<()> {
+    record_attempt(dir, turn, 0, "", "")
 }
 
 impl Attempt {
     async fn validate(&self, home: &Path) -> R<()> {
         if self.policy != policy()?
             || desktop::login_in_progress()
-            || !configure(home, &env::current_exe().map_err(|_| CONFIG)?, None)?
+            || !configure_with_relink(home, &env::current_exe().map_err(|_| CONFIG)?, None, false)?
+                .0
             || desktop::agy_stop_owner(self.pid).await? != self.owner
             || accounts::agy_task_check(home, Some(&self.id))?.as_ref() != Some(&self.turn)
         {
@@ -541,17 +701,13 @@ impl Attempt {
         home: &Path,
     ) -> R<String> {
         let mut identities = HashSet::new();
+        let now_s = unix_secs();
         if self.policy.account != active
             || book
                 .list
                 .iter()
                 .any(|c| !identities.insert(c.email.trim().to_ascii_lowercase()))
-            || book.history.iter().any(|e| {
-                matches!(
-                    e["event"].as_str(),
-                    Some("switch" | "pending" | "failed" | "expired" | "unverified" | "login")
-                ) && unix_secs().saturating_sub(e["at"].as_u64().unwrap_or_default()) < 60
-            })
+            || switch_cooling_down(&book.history, now_s, true)
             || env::var("ORBIT_NO_WINCRED").is_ok_and(|v| v == "1")
         {
             return Err(BLOCKED.into());
@@ -566,14 +722,18 @@ impl Attempt {
             .find(|c| c.email == active)
             .ok_or(BLOCKED)?;
         let q = quota(&source.rows, self.kind, &self.policy.model, unix_secs()).ok_or(BLOCKED)?;
-        if q.remaining != 0.0 {
+        if q.remaining > 0.05 {
             return Err(BLOCKED.into());
         }
         let group = source.group.clone();
+        let tried = tried_accounts(dir, &self.turn);
         let targets: Vec<_> = book
             .list
             .iter()
-            .filter(|c| c.email != active && c.group == group)
+            .filter(|c| {
+                let lower = c.email.trim().to_ascii_lowercase();
+                c.email != active && c.group == group && !tried.contains(&lower)
+            })
             .filter_map(|c| Some((c.email.clone(), switch_target(&vault, &c.email).ok()?)))
             .collect();
         let mut fresh = HashSet::new();
@@ -607,12 +767,18 @@ impl Attempt {
         Ok(target)
     }
 
-    pub(super) async fn claim(&self, home: &Path, dir: &Path) -> R<()> {
+    pub(super) async fn claim(&self, home: &Path, dir: &Path, target: &str) -> R<()> {
         self.validate(home).await?;
         if self.began.elapsed() > CLAIM_DEADLINE {
             return Err(BLOCKED.into());
         }
-        record_once(dir, &self.turn)
+        record_attempt(
+            dir,
+            &self.turn,
+            self.execution_num,
+            &self.policy.account,
+            target,
+        )
     }
 
     pub(super) async fn confirm(
@@ -621,7 +787,7 @@ impl Attempt {
         dir: &Path,
         book: &Book,
         target: &str,
-    ) -> R<()> {
+    ) -> R<usize> {
         let read = |email: &str| {
             let card = book.list.iter().find(|c| c.email == email)?;
             quota(&card.rows, self.kind, &self.policy.model, unix_secs())
@@ -633,14 +799,26 @@ impl Attempt {
             return Err(BLOCKED.into());
         }
         self.validate(home).await?;
-        welcome::after_switch(dir, &self.owner, &self.policy.account, target).await?;
-        if status(&cli()?).await? != target
+        let remaining = Duration::from_secs(STOP_TIMEOUT - 10).saturating_sub(self.began.elapsed());
+        let dismissed = welcome::after_switch(
+            dir,
+            &self.owner,
+            &self.policy.account,
+            target,
+            Some((&self.id, remaining)),
+        )
+        .await?;
+        if timeout(Duration::from_secs(4), status(&cli()?))
+            .await
+            .map_err(|_| BLOCKED)??
+            != target
             || q.reset <= unix_secs()
             || self.began.elapsed() > Duration::from_secs(STOP_TIMEOUT - 8)
         {
             return Err(BLOCKED.into());
         }
-        self.validate(home).await
+        self.validate(home).await?;
+        Ok(dismissed)
     }
 }
 
@@ -657,7 +835,7 @@ mod tests {
             "artifactDirectoryPath":format!("{HOME}/.gemini/antigravity/brain/{ID}")})
     }
 
-    fn parse(v: Value) -> Option<[u8; 37]> {
+    fn parse(v: Value) -> Option<[u8; 38]> {
         serde_json::from_value::<Stop>(v)
             .ok()?
             .message(Path::new(HOME))
@@ -668,10 +846,35 @@ mod tests {
         let msg = parse(event()).unwrap();
         assert_eq!(&msg[..36], ID.as_bytes());
         assert_eq!(msg[36], 1);
+        assert_eq!(msg[37], 0);
         let mut third = event();
         third["modelName"] = json!("claude-4");
         third["artifactDirectoryPath"] = json!(format!("~/.gemini/antigravity/brain/{ID}"));
         assert_eq!(parse(third).unwrap()[36], 2);
+        // Model alias & continuation chaining up to MAX_CHAIN - 1
+        let mut chained = event();
+        chained["modelName"] = json!("Orchestrator (Neon)");
+        chained["error"] = json!("You have reached your quota for this window.");
+        chained["executionNum"] = json!(1);
+        chained["continuationActive"] = json!(true);
+        chained["artifactDirectoryPath"] = json!(format!(
+            "c:/isolated profile/.gemini/antigravity/brain/{ID}"
+        ));
+        let cmsg = parse(chained).unwrap();
+        assert_eq!(cmsg[36], 1);
+        assert_eq!(cmsg[37], 1);
+        let mut sonnet = event();
+        sonnet["modelName"] = json!("Sonnet 4");
+        sonnet["executionNum"] = json!(3);
+        sonnet["continuationActive"] = json!(true);
+        assert_eq!(parse(sonnet).unwrap()[36], 2);
+        // Mismatched executionNum/continuationActive and MAX_CHAIN overflow are rejected
+        for (exec_n, cont) in [(0, true), (1, false), (4, true)] {
+            let mut ev = event();
+            ev["executionNum"] = json!(exec_n);
+            ev["continuationActive"] = json!(cont);
+            assert!(parse(ev).is_none());
+        }
         for (k, v) in [
             ("hookEventName", json!("PreInvocation")),
             ("terminationReason", json!("USER_CANCELED")),
@@ -687,6 +890,7 @@ mod tests {
             ("error", json!("quota exhausted per minute")),
             ("error", json!("API timeout")),
             ("error", json!("Subscription expired")),
+            ("error", json!("Model overloaded, try again")),
             (
                 "artifactDirectoryPath",
                 json!(format!("{HOME}/.gemini/antigravity-cli/brain/{ID}")),
@@ -702,6 +906,60 @@ mod tests {
         }
         assert_eq!(decision(false), json!({}));
         assert_eq!(decision(true)["decision"], "continue");
+    }
+
+    #[test]
+    fn configure_relink_updates_moved_orbit_hook_only_when_requested() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let old_exe = Path::new(r"C:\Downloads\Orbit.exe");
+        let new_exe = Path::new(r"D:\Apps\Orbit.exe");
+        assert!(configure(home, old_exe, Some(true)).unwrap());
+        // Passive read reports mismatch cleanly without overwriting or erroring.
+        assert_eq!(
+            configure_with_relink(home, new_exe, None, false).unwrap(),
+            (false, true)
+        );
+        // Explicit enable without relink refuses to overwrite.
+        assert!(configure_with_relink(home, new_exe, Some(true), false).is_err());
+        // Explicit relink updates to new executable path.
+        assert_eq!(
+            configure_with_relink(home, new_exe, Some(true), true).unwrap(),
+            (true, false)
+        );
+        assert_eq!(
+            configure_with_relink(home, new_exe, None, false).unwrap(),
+            (true, false)
+        );
+        // Non-Orbit entry with the same key is never overwritten even with relink=true.
+        let path = home.join(".gemini/config/hooks.json");
+        fs::write(
+            &path,
+            json!({KEY:{"Stop":[{"type":"command","command":"other.exe"}]}}).to_string(),
+        )
+        .unwrap();
+        assert!(configure_with_relink(home, new_exe, Some(true), true).is_err());
+    }
+
+    #[test]
+    fn stop_receipts_chain_prevents_ping_pong_and_loads_legacy() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        // Legacy Vec<String> receipt remains readable and blocks duplicate execution_num=0.
+        save(
+            &dir.join("agy-stop-receipts.dat"),
+            &vec!["legacy-turn".to_owned()],
+        )
+        .unwrap();
+        assert!(record_attempt(dir, "legacy-turn", 0, "a@example.com", "b@example.com").is_err());
+        // Fresh multi-account chain A -> B -> C records tried accounts and blocks duplicates.
+        record_attempt(dir, "turn-1", 0, "a@example.com", "b@example.com").unwrap();
+        assert!(record_attempt(dir, "turn-1", 0, "a@example.com", "c@example.com").is_err());
+        let tried = tried_accounts(dir, "turn-1");
+        assert!(tried.contains("a@example.com") && tried.contains("b@example.com"));
+        assert!(!tried.contains("c@example.com"));
+        record_attempt(dir, "turn-1", 1, "b@example.com", "c@example.com").unwrap();
+        assert!(tried_accounts(dir, "turn-1").contains("c@example.com"));
     }
 
     #[test]
@@ -817,7 +1075,14 @@ mod tests {
                 .email,
             b.email
         );
-        assert!(pick(&read(0.01), [(&a, read(0.8))].into_iter()).is_none());
+        // 1% cache lag is tolerated on confirmed Stop error; 10% is rejected.
+        assert_eq!(
+            pick(&read(0.01), [(&a, read(0.8))].into_iter())
+                .unwrap()
+                .email,
+            a.email
+        );
+        assert!(pick(&read(0.10), [(&a, read(0.8))].into_iter()).is_none());
         assert!(pick(&read(0.), [(&b, read(0.))].into_iter()).is_none());
         let mut incomplete = read(0.9);
         incomplete.keys.pop_first();
@@ -861,7 +1126,9 @@ mod tests {
             &read(0.),
             &quota(&weekly, Family::Gemini, "", now).unwrap()
         ));
-        assert!(!can_resume(&read(0.01), &read(0.02)));
+        assert!(can_resume(&read(0.01), &read(0.02)));
+        assert!(!can_resume(&read(0.02), &read(0.02)));
+        assert!(!can_resume(&read(0.06), &read(0.8)));
     }
 
     #[tokio::test]
@@ -881,7 +1148,7 @@ mod tests {
                 .unwrap();
             let pid = peer(server.as_raw_handle(), true).unwrap();
             assert_eq!(pid, std::process::id());
-            let mut buf = [0; 37];
+            let mut buf = [0; 38];
             server.read_exact(&mut buf).await.unwrap();
             assert_eq!(buf, msg);
             server.write_u8(answer).await.unwrap();

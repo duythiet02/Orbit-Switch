@@ -124,7 +124,21 @@ export default function AccountTools({
             onChange={e => resume.toggle(e.target.checked)} />
           {tr("Hết hạn mức, tiếp tục đúng tác vụ trong Antigravity Desktop")}
         </label>
+        {resume.hookMismatch && (
+          <button
+            type="button"
+            disabled={!!busy || resume.pending}
+            onClick={() => resume.toggle(true, null, true)}
+          >
+            {tr("Cập nhật đường dẫn hook")}
+          </button>
+        )}
       </div>
+      {resume.hookMismatch && (
+        <p className="warnText">
+          {tr("Hook đang trỏ bản Orbit.exe khác. Bấm Cập nhật đường dẫn hook để gắn vào bản đang chạy.")}
+        </p>
+      )}
       <p>
         {tr("Thêm hook Stop của Google. Tài khoản dự phòng cùng nhóm có thể nhận ngữ cảnh tác vụ. Orbit chỉ yêu cầu tiếp tục một lần và giữ Desktop mở.")}
         {resume.installed && " " + tr("Nếu tác vụ đã dừng vì hết hạn mức, Orbit có thể dùng phiên còn dưới ngưỡng khi không có lựa chọn tốt hơn.")}
@@ -138,8 +152,22 @@ export default function AccountTools({
               onChange={e => resume.toggle(null, e.target.checked)} />
             {tr("Tự bấm Continue ở màn hình chào khi tự chuyển tài khoản")}
           </label>
+          {resume.welcome && resume.uncovered > 0 && (
+            <button
+              type="button"
+              disabled={!!busy || resume.pending}
+              onClick={() => resume.toggle(null, true)}
+            >
+              {tr("Cập nhật đồng ý")}
+            </button>
+          )}
         </div>
-        <p>{tr("Chỉ cho các phiên đã lưu lúc bật. Giữ hai ô đã chọn, cho phép Google dùng dữ liệu tương tác và gửi email. Nếu nội dung thay đổi, Orbit sẽ dừng.")}</p>
+        {resume.welcome && resume.uncovered > 0 && (
+          <p className="warnText">
+            {tr("Có tài khoản mới chưa xác nhận màn hình chào.")}
+          </p>
+        )}
+        <p>{tr("Orbit đưa Antigravity lên trước khi tự chuyển giữa các phiên đã lưu lúc bật. Giữ hai ô đã chọn, cho phép Google dùng dữ liệu tương tác và gửi email. Nếu nội dung thay đổi, Orbit sẽ dừng.")}</p>
       </>}
       <p>
         {tr("Chỉ chuyển trong cùng nhóm, kể cả nhóm để trống. Cảnh báo ở 20%, 10% và 5%.")}

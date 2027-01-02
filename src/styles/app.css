@@ -1856,6 +1856,22 @@ body.dark .autoSwitchBadge.warn {
   font-size: 12px;
   color: var(--text-muted);
 }
+.agyRecoveryBar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  margin-top: 4px;
+}
+.agyRecoveryBar .warnText,
+.warnText {
+  color: var(--warn-text);
+}
+.agyRecoveryBar .okText {
+  color: var(--ok-text);
+  font-weight: 600;
+}
 .autoSwitchControls label {
   display: flex;
   align-items: center;

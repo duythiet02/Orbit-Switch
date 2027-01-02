@@ -1,7 +1,7 @@
 {
   "Nếu tác vụ đã dừng vì hết hạn mức, Orbit có thể dùng phiên còn dưới ngưỡng khi không có lựa chọn tốt hơn.": "After a quota stop, Orbit can use a backup below the threshold if no better option is available.",
   "Tự bấm Continue ở màn hình chào khi tự chuyển tài khoản": "Select Continue on the welcome screen after automatic switching",
-  "Chỉ cho các phiên đã lưu lúc bật. Giữ hai ô đã chọn, cho phép Google dùng dữ liệu tương tác và gửi email. Nếu nội dung thay đổi, Orbit sẽ dừng.": "Applies to sessions saved when enabled. Keeps both boxes checked, allowing Google to use interaction data and send emails. Orbit stops if the text changes.",
+  "Orbit đưa Antigravity lên trước khi tự chuyển giữa các phiên đã lưu lúc bật. Giữ hai ô đã chọn, cho phép Google dùng dữ liệu tương tác và gửi email. Nếu nội dung thay đổi, Orbit sẽ dừng.": "Orbit brings Antigravity to the front when switching automatically between sessions saved when enabled. Both boxes stay checked, allowing Google to use interaction data and send emails. Orbit stops if the text changes.",
   "Hãy kiểm tra màn hình chào trong Antigravity. Orbit chưa thể xác nhận để tiếp tục.": "Check the welcome screen in Antigravity. Orbit could not confirm it was safe to proceed.",
   "Hết hạn mức, tiếp tục đúng tác vụ trong Antigravity Desktop": "Resume the same task in Antigravity Desktop when quota runs out",
   "Thêm hook Stop của Google. Tài khoản dự phòng cùng nhóm có thể nhận ngữ cảnh tác vụ. Orbit chỉ yêu cầu tiếp tục một lần và giữ Desktop mở.": "Adds a Google Stop hook. A backup in the same group may receive the task context. Orbit requests one continuation and leaves Desktop open.",
@@ -949,5 +949,15 @@
   "Đang chờ task, hàng đợi hoặc CLI Codex khác hoàn tất. Phiên hiện tại được giữ nguyên.": "Waiting for another Codex task, queue or CLI to finish. Your current session is unchanged.",
   "Chưa xác minh được Codex Desktop đang giữ cuộc trò chuyện. Orbit sẽ kiểm tra lại.": "Orbit is waiting to verify the Codex Desktop window that owns this conversation.",
   "Chưa xác minh được tài khoản Codex hiện tại. Kiểm tra đăng nhập trong Desktop.": "Orbit cannot verify the current Codex account. Check your sign-in in Desktop.",
-  "Lịch sử Codex đang bận. Orbit sẽ thử lại.": "Codex history is busy. Orbit will retry."
+  "Lịch sử Codex đang bận. Orbit sẽ thử lại.": "Codex history is busy. Orbit will retry.",
+  "Hook đang trỏ bản Orbit.exe khác.": "Hook points to a different Orbit.exe build.",
+  "Hook đang trỏ bản Orbit.exe khác. Bấm Cập nhật đường dẫn hook để gắn vào bản đang chạy.": "Hook points to a different Orbit.exe build. Click Update hook path to point it at this running build.",
+  "Cập nhật hook": "Update hook",
+  "Cập nhật đường dẫn hook": "Update hook path",
+  "Tự tiếp tục tác vụ & bỏ qua màn hình chào: Sẵn sàng": "Auto-continue tasks & welcome screen: Ready",
+  "Có tài khoản mới chưa xác nhận màn hình chào.": "New account(s) have not yet confirmed the welcome screen.",
+  "Cập nhật đồng ý": "Refresh consent",
+  "Tự tiếp tục tác vụ đang bật · chưa tự bấm Continue màn hình chào": "Task continuation is on · welcome auto-Continue is off",
+  "Bật tự bấm Continue": "Enable auto-Continue",
+  "Bật tự tiếp tục tác vụ Desktop": "Enable Desktop task continuation"
 }
